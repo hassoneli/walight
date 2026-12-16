@@ -1,0 +1,4 @@
+1.0.3
+-----
+* Support archive folder.
+* qr code not is keeping the screen on.
