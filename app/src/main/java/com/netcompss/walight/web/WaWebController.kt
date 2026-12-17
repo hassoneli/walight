@@ -2,12 +2,18 @@ package com.netcompss.walight.web
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.util.Base64
 import android.util.Log
 import com.netcompss.walight.model.NewMessageEvent
+import com.netcompss.walight.model.WaCallPhase
+import com.netcompss.walight.model.WaCallState
 import com.netcompss.walight.model.WaChat
 import com.netcompss.walight.model.WaConnectionState
 import com.netcompss.walight.model.WaMessage
 import com.netcompss.walight.model.WaSendResult
+import com.netcompss.walight.service.WaCallService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -20,6 +26,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -91,6 +98,16 @@ class WaWebController(private val appContext: Context) {
     private val _newMessageEvents = MutableSharedFlow<NewMessageEvent>(extraBufferCapacity = 32)
     val newMessageEvents: SharedFlow<NewMessageEvent> = _newMessageEvents.asSharedFlow()
 
+    private val _callState = MutableStateFlow(WaCallState())
+    val callState: StateFlow<WaCallState> = _callState.asStateFlow()
+
+    private val _isSpeakerEnabled = MutableStateFlow(true)
+    val isSpeakerEnabled: StateFlow<Boolean> = _isSpeakerEnabled.asStateFlow()
+
+    fun setSpeakerState(enabled: Boolean) {
+        _isSpeakerEnabled.value = enabled
+    }
+
     fun setMonitoringActive(active: Boolean) {
         _isMonitoring.value = active
     }
@@ -123,12 +140,88 @@ class WaWebController(private val appContext: Context) {
                 }
                 delay(400)
                 startPollingLoop()
+                startCallEventLoop()
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed to start native whatsmeow bridge", t)
                 _connectionState.value = WaConnectionState.ERROR
                 _statusDetail.value = "Engine error: ${t.message ?: t.javaClass.simpleName}"
                 started = false
             }
+        }
+    }
+
+    private fun startCallEventLoop() {
+        scope.launch {
+            var lastSeq = 0L
+            while (isActive) {
+                val json = httpGet("/call/events?since=$lastSeq&timeout=25", readTimeoutMs = 35_000)
+                if (json != null) {
+                    val parsed = WaBridgeParser.parseCallState(json)
+                    if (parsed.seq > lastSeq || parsed.phase != _callState.value.phase) {
+                        val prevPhase = _callState.value.phase
+                        lastSeq = parsed.seq
+                        _callState.value = parsed
+                        if (parsed.phase in listOf(
+                                WaCallPhase.RINGING,
+                                WaCallPhase.CALLING,
+                                WaCallPhase.CONNECTING,
+                                WaCallPhase.ACTIVE
+                            ) && prevPhase == WaCallPhase.IDLE
+                        ) {
+                            WaCallService.sync(appContext)
+                        } else if (parsed.phase == WaCallPhase.IDLE || parsed.phase == WaCallPhase.ENDED) {
+                            WaCallService.stop(appContext)
+                        }
+                    }
+                } else {
+                    delay(1_500L)
+                }
+            }
+        }
+    }
+
+    fun startCall(chatId: String, peerName: String) {
+        scope.launch {
+            val payload = """{"chatId":"${WaBridgeParser.escapeJsString(chatId)}","peerName":"${WaBridgeParser.escapeJsString(peerName)}"}"""
+            httpPost("/call/start", payload)
+            WaCallService.sync(appContext)
+        }
+    }
+
+    fun answerCall() {
+        scope.launch {
+            httpPost("/call/answer", "{}")
+            WaCallService.sync(appContext)
+        }
+    }
+
+    fun rejectCall() {
+        scope.launch {
+            httpPost("/call/reject", "{}")
+        }
+    }
+
+    fun hangupCall() {
+        scope.launch {
+            httpPost("/call/hangup", "{}")
+        }
+    }
+
+    fun setCallMuted(muted: Boolean) {
+        scope.launch {
+            httpPost("/call/mute", """{"muted":$muted}""")
+        }
+    }
+
+    fun toggleSpeaker() {
+        val next = !_isSpeakerEnabled.value
+        _isSpeakerEnabled.value = next
+        WaCallService.setSpeaker(appContext, next)
+    }
+
+    fun dismissEndedCall() {
+        scope.launch {
+            httpPost("/call/dismiss", "{}")
         }
     }
 
@@ -288,6 +381,105 @@ class WaWebController(private val appContext: Context) {
         return requestId
     }
 
+    fun sendImage(chatId: String, imageUri: Uri, caption: String = ""): String {
+        val requestId = UUID.randomUUID().toString()
+        scope.launch {
+            try {
+                val encoded = encodeImageForUpload(imageUri)
+                if (encoded == null) {
+                    _sendResults.tryEmit(WaSendResult(requestId, false, "Could not read image"))
+                    return@launch
+                }
+                val (jpegBytes, thumbBytes, width, height) = encoded
+                val dataB64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+                val thumbB64 = Base64.encodeToString(thumbBytes, Base64.NO_WRAP)
+                val cleanCaption = caption.trim()
+                val payload = buildString(dataB64.length + thumbB64.length + 256) {
+                    append("""{"chatId":"""")
+                    append(WaBridgeParser.escapeJsString(chatId))
+                    append("""","caption":"""")
+                    append(WaBridgeParser.escapeJsString(cleanCaption))
+                    append("""","mimeType":"image/jpeg","width":""")
+                    append(width)
+                    append(""","height":""")
+                    append(height)
+                    append(""","data":"""")
+                    append(dataB64)
+                    append("""","thumbnail":"""")
+                    append(thumbB64)
+                    append(""""}""")
+                }
+                val resp = httpPost("/send-image", payload, readTimeoutMs = 50_000)
+                val parsed = if (resp != null) WaBridgeParser.parseSingleObject(resp) else emptyMap()
+                val ok = parsed["ok"] == "true"
+                val error = parsed["error"]?.ifBlank { null }
+                _sendResults.tryEmit(WaSendResult(requestId, ok, error ?: if (!ok) "Photo send failed" else null))
+                if (ok) {
+                    fetchMessages(chatId)
+                    fetchChats()
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "sendImage failed", t)
+                _sendResults.tryEmit(WaSendResult(requestId, false, t.message ?: "Photo send failed"))
+            }
+        }
+        return requestId
+    }
+
+    private data class EncodedImage(
+        val jpeg: ByteArray,
+        val thumbnail: ByteArray,
+        val width: Int,
+        val height: Int
+    )
+
+    private fun encodeImageForUpload(uri: Uri): EncodedImage? {
+        val resolver = appContext.contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        val srcW = bounds.outWidth
+        val srcH = bounds.outHeight
+        if (srcW <= 0 || srcH <= 0) return null
+
+        val maxDim = 1600
+        var sampleSize = 1
+        while (srcW / sampleSize > maxDim * 2 || srcH / sampleSize > maxDim * 2) {
+            sampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = resolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, decodeOpts)
+        } ?: return null
+
+        val scaled = scaleBitmapIfNeeded(decoded, maxDim)
+        if (scaled !== decoded) decoded.recycle()
+
+        val jpegOut = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 82, jpegOut)
+        val finalW = scaled.width
+        val finalH = scaled.height
+
+        val thumb = scaleBitmapIfNeeded(scaled, 160)
+        val thumbOut = ByteArrayOutputStream()
+        thumb.compress(Bitmap.CompressFormat.JPEG, 60, thumbOut)
+        if (thumb !== scaled) thumb.recycle()
+        scaled.recycle()
+
+        return EncodedImage(jpegOut.toByteArray(), thumbOut.toByteArray(), finalW, finalH)
+    }
+
+    private fun scaleBitmapIfNeeded(src: Bitmap, maxDim: Int): Bitmap {
+        val w = src.width
+        val h = src.height
+        val longest = maxOf(w, h)
+        if (longest <= maxDim) return src
+        val ratio = maxDim.toFloat() / longest.toFloat()
+        val newW = (w * ratio).toInt().coerceAtLeast(1)
+        val newH = (h * ratio).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(src, newW, newH, true)
+    }
+
     fun requestPhoneLink(phoneNumber: String) {
         val cleaned = phoneNumber.trim()
         if (cleaned.isEmpty()) return
@@ -351,12 +543,12 @@ class WaWebController(private val appContext: Context) {
         }
     }
 
-    private fun httpGet(path: String): String? {
+    private fun httpGet(path: String, readTimeoutMs: Int = 5000): String? {
         return try {
             val conn = (URL("$BASE_URL$path").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 3000
-                readTimeout = 5000
+                readTimeout = readTimeoutMs
             }
             try {
                 if (conn.responseCode in 200..299) {
@@ -373,13 +565,13 @@ class WaWebController(private val appContext: Context) {
         }
     }
 
-    private fun httpPost(path: String, jsonBody: String): String? {
+    private fun httpPost(path: String, jsonBody: String, readTimeoutMs: Int = 20000): String? {
         return try {
             val conn = (URL("$BASE_URL$path").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 5000
-                readTimeout = 20000
+                readTimeout = readTimeoutMs
                 setRequestProperty("Content-Type", "application/json")
             }
             try {

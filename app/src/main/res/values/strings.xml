@@ -5,6 +5,8 @@
     <string name="channel_service_desc">Keeps WhatsApp Web connected in the background</string>
     <string name="channel_messages_name">WhatsApp Messages</string>
     <string name="channel_messages_desc">Notifications for new incoming WhatsApp messages</string>
+    <string name="channel_calls_name">WhatsApp Voice Calls</string>
+    <string name="channel_calls_desc">Incoming and ongoing WhatsApp voice calls</string>
     <string name="reply_action">Reply</string>
     <string name="reply_hint">Type or speak reply…</string>
 </resources>

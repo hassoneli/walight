@@ -1,4 +1,5 @@
 <<<<<<< HEAD
+*.jks
 *.iml
 .gradle
 /local.properties

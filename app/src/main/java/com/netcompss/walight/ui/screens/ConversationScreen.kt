@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.runtime.Composable
@@ -74,8 +76,11 @@ private val QUICK_REPLIES = listOf(
 @Composable
 fun ConversationScreen(
     chatName: String,
+    canCall: Boolean,
     messages: List<WaMessage>,
     sendStatusText: String?,
+    onCall: () -> Unit,
+    onAttachImage: () -> Unit,
     onLoadOlder: () -> Unit,
     onSendReply: (String) -> Unit
 ) {
@@ -190,53 +195,91 @@ fun ConversationScreen(
 
             item(key = "reply_actions") {
                 Spacer(modifier = Modifier.height(4.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Button(
-                        onClick = {
-                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                                putExtra(
-                                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-                                )
-                                putExtra(RecognizerIntent.EXTRA_PROMPT, "Reply to $chatName")
-                            }
-                            runCatching { voiceInputLauncher.launch(intent) }
-                        },
-                        modifier = Modifier.size(44.dp),
-                        colors = ButtonDefaults.primaryButtonColors(
-                            backgroundColor = WaGreen,
-                            contentColor = Color.Black
-                        )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Mic,
-                            contentDescription = "Voice Reply",
-                            modifier = Modifier.size(22.dp)
-                        )
+                        Button(
+                            onClick = {
+                                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                    putExtra(
+                                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                                    )
+                                    putExtra(RecognizerIntent.EXTRA_PROMPT, "Reply to $chatName")
+                                }
+                                runCatching { voiceInputLauncher.launch(intent) }
+                            },
+                            modifier = Modifier.size(44.dp),
+                            colors = ButtonDefaults.primaryButtonColors(
+                                backgroundColor = WaGreen,
+                                contentColor = Color.Black
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = "Voice Reply",
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                val remoteInputs = listOf(
+                                    RemoteInput.Builder(REMOTE_INPUT_KEY)
+                                        .setLabel("Reply to $chatName")
+                                        .build()
+                                )
+                                val intent = RemoteInputIntentHelper.createActionRemoteInputIntent()
+                                RemoteInputIntentHelper.putRemoteInputsExtra(intent, remoteInputs)
+                                runCatching { remoteInputLauncher.launch(intent) }
+                            },
+                            modifier = Modifier.size(44.dp),
+                            colors = ButtonDefaults.secondaryButtonColors()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Keyboard,
+                                contentDescription = "Keyboard Reply",
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
 
-                    Button(
-                        onClick = {
-                            val remoteInputs = listOf(
-                                RemoteInput.Builder(REMOTE_INPUT_KEY)
-                                    .setLabel("Reply to $chatName")
-                                    .build()
-                            )
-                            val intent = RemoteInputIntentHelper.createActionRemoteInputIntent()
-                            RemoteInputIntentHelper.putRemoteInputsExtra(intent, remoteInputs)
-                            runCatching { remoteInputLauncher.launch(intent) }
-                        },
-                        modifier = Modifier.size(44.dp),
-                        colors = ButtonDefaults.secondaryButtonColors()
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Keyboard,
-                            contentDescription = "Keyboard Reply",
-                            modifier = Modifier.size(22.dp)
-                        )
+                        Button(
+                            onClick = onAttachImage,
+                            modifier = Modifier.size(44.dp),
+                            colors = ButtonDefaults.secondaryButtonColors()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Image,
+                                contentDescription = "Attach Photo",
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+
+                        if (canCall) {
+                            Button(
+                                onClick = onCall,
+                                modifier = Modifier.size(44.dp),
+                                colors = ButtonDefaults.secondaryButtonColors(
+                                    contentColor = WaGreen
+                                )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Call,
+                                    contentDescription = "Voice Call",
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }

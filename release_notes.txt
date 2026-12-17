@@ -1,3 +1,12 @@
+1.0.5
+-----
+* Added support for attaching pictures and screenshots from the watch (with optional caption and Screenshots filter).
+* Enabled ABI-split APKs (arm64-v8a, armeabi-v7a, x86_64) for smaller downloads.
+
+1.0.4
+-----
+* Added 1:1 WhatsApp voice calling (outgoing and incoming).
+
 1.0.3
 -----
 * Support archive folder.

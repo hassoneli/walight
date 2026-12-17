@@ -28,14 +28,15 @@ import (
 	"unsafe"
 
 	_ "github.com/mattn/go-sqlite3"
-	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/appstate"
-	"go.mau.fi/whatsmeow/proto/waE2E"
-	"go.mau.fi/whatsmeow/store"
-	"go.mau.fi/whatsmeow/store/sqlstore"
-	"go.mau.fi/whatsmeow/types"
-	"go.mau.fi/whatsmeow/types/events"
-	waLog "go.mau.fi/whatsmeow/util/log"
+	whatsmeow "github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/appstate"
+	"github.com/polymorfa/hypermeow/proto/waE2E"
+	"github.com/polymorfa/hypermeow/store"
+	"github.com/polymorfa/hypermeow/store/sqlstore"
+	"github.com/polymorfa/hypermeow/types"
+	"github.com/polymorfa/hypermeow/types/events"
+	waLog "github.com/polymorfa/hypermeow/util/log"
+	"github.com/purpshell/meowcaller"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -78,6 +79,8 @@ type Bridge struct {
 	dbWriteCh chan func()
 	container *sqlstore.Container
 	client    *whatsmeow.Client
+	caller    *meowcaller.Client
+	callMgr   *callManager
 	cancelCtx context.CancelFunc
 
 	chats    map[string]*ChatDTO
@@ -99,9 +102,10 @@ func logi(format string, args ...interface{}) {
 	C.free(unsafe.Pointer(cmsg))
 }
 
-func newBridge(dataDir string) *Bridge {
+func newBridge(dataDir string, audioPort int) *Bridge {
 	// Identify as WaLight in WhatsApp → Linked Devices and request full history sync
 	store.SetOSInfo("WaLight (Wear OS)", [3]uint32{1, 0, 2})
+	store.SetWAVersion(store.WAVersionContainer{2, 3000, 1054751086})
 	store.DeviceProps.RequireFullSync = proto.Bool(true)
 
 	b := &Bridge{
@@ -114,6 +118,7 @@ func newBridge(dataDir string) *Bridge {
 		archived: make(map[string]bool),
 		jidPairs: make(map[string]string),
 	}
+	b.callMgr = newCallManager(b, audioPort)
 	b.initCacheDB()
 	return b
 }
@@ -290,12 +295,16 @@ func (b *Bridge) setState(state, detail string) {
 
 func (b *Bridge) initClient() {
 	b.mu.Lock()
+	if b.callMgr != nil {
+		go b.callMgr.abortActive("reconnecting")
+	}
 	if b.cancelCtx != nil {
 		b.cancelCtx()
 	}
 	if b.client != nil {
 		b.client.Disconnect()
 		b.client = nil
+		b.caller = nil
 	}
 	if b.container != nil {
 		_ = b.container.Close()
@@ -333,9 +342,12 @@ func (b *Bridge) initClient() {
 	client.EmitAppStateEventsOnFullSync = true
 	client.AddEventHandler(b.handleEvent)
 
+	caller := b.callMgr.initCaller(client)
+
 	b.mu.Lock()
 	b.container = container
 	b.client = client
+	b.caller = caller
 	b.mu.Unlock()
 
 	b.syncArchivedFromStore()
@@ -1068,6 +1080,102 @@ func (b *Bridge) sendMessage(chatID, text string) error {
 	return nil
 }
 
+func (b *Bridge) sendImage(chatID, caption, mimeType string, width, height uint32, data, thumbnail []byte) error {
+	if len(data) == 0 {
+		return fmt.Errorf("empty image data")
+	}
+	if mimeType == "" {
+		mimeType = http.DetectContentType(data)
+		if !strings.HasPrefix(mimeType, "image/") {
+			mimeType = "image/jpeg"
+		}
+	}
+
+	b.mu.RLock()
+	client := b.client
+	b.mu.RUnlock()
+	if client == nil || !client.IsConnected() {
+		return fmt.Errorf("not connected to WhatsApp")
+	}
+
+	jid, err := types.ParseJID(chatID)
+	if err != nil {
+		return fmt.Errorf("invalid chat id: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	uploaded, err := client.Upload(ctx, data, whatsmeow.MediaImage)
+	if err != nil {
+		return fmt.Errorf("upload failed: %w", err)
+	}
+
+	fileLen := uploaded.FileLength
+	imageMsg := &waE2E.ImageMessage{
+		Mimetype:      proto.String(mimeType),
+		URL:           &uploaded.URL,
+		DirectPath:    &uploaded.DirectPath,
+		MediaKey:      uploaded.MediaKey,
+		FileEncSHA256: uploaded.FileEncSHA256,
+		FileSHA256:    uploaded.FileSHA256,
+		FileLength:    &fileLen,
+	}
+	if strings.TrimSpace(caption) != "" {
+		imageMsg.Caption = proto.String(strings.TrimSpace(caption))
+	}
+	if width > 0 {
+		w := width
+		imageMsg.Width = &w
+	}
+	if height > 0 {
+		h := height
+		imageMsg.Height = &h
+	}
+	if len(thumbnail) > 0 {
+		imageMsg.JPEGThumbnail = thumbnail
+	}
+
+	resp, err := client.SendMessage(ctx, jid, &waE2E.Message{
+		ImageMessage: imageMsg,
+	})
+	if err != nil {
+		return err
+	}
+
+	ts := resp.Timestamp.Unix()
+	if ts == 0 {
+		ts = time.Now().Unix()
+	}
+
+	preview := "[Photo]"
+	if strings.TrimSpace(caption) != "" {
+		preview = "[Photo] " + strings.TrimSpace(caption)
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	jidStr := jid.ToNonAD().String()
+	if chat, ok := b.chats[jidStr]; ok {
+		chat.LastMessage = preview
+		chat.Time = formatTimestamp(ts)
+		chat.Timestamp = ts
+		chat.UnreadCount = 0
+		b.saveChatAsync(*chat)
+	}
+	dto := &MessageDTO{
+		ID:         resp.ID,
+		Sender:     "You",
+		Text:       preview,
+		Time:       formatTimestamp(ts),
+		IsOutgoing: true,
+		Timestamp:  ts,
+	}
+	b.appendMessageLocked(jidStr, dto)
+	b.saveMessageAsync(jidStr, *dto)
+	return nil
+}
+
 func (b *Bridge) pairPhone(phone string) (string, error) {
 	digits := digitsOnly(phone)
 	if len(digits) < 7 {
@@ -1248,6 +1356,28 @@ func (b *Bridge) startHTTP(port int) {
 		writeJSON(w, map[string]interface{}{"ok": true})
 	})
 
+	mux.HandleFunc("/send-image", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 24<<20)
+		var req struct {
+			ChatID    string `json:"chatId"`
+			Caption   string `json:"caption"`
+			MimeType  string `json:"mimeType"`
+			Width     uint32 `json:"width"`
+			Height    uint32 `json:"height"`
+			Data      []byte `json:"data"`
+			Thumbnail []byte `json:"thumbnail"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		if err := b.sendImage(req.ChatID, req.Caption, req.MimeType, req.Width, req.Height, req.Data, req.Thumbnail); err != nil {
+			writeJSON(w, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]interface{}{"ok": true})
+	})
+
 	mux.HandleFunc("/pair-phone", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Phone string `json:"phone"`
@@ -1273,6 +1403,8 @@ func (b *Bridge) startHTTP(port int) {
 		go b.resetSession()
 		writeJSON(w, map[string]interface{}{"ok": true})
 	})
+
+	b.callMgr.registerRoutes(mux)
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	ln, err := net.Listen("tcp", addr)
@@ -1371,7 +1503,9 @@ func StartWaBridge(dataDir *C.char, port C.int) C.int {
 	dir := C.GoString(dataDir)
 	p := int(port)
 	startOnce.Do(func() {
-		globalBridge = newBridge(dir)
+		audioPort := p + 1
+		globalBridge = newBridge(dir, audioPort)
+		go globalBridge.callMgr.startAudioServer()
 		go globalBridge.startHTTP(p)
 		go globalBridge.initClient()
 	})

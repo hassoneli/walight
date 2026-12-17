@@ -1,5 +1,8 @@
 package com.netcompss.walight.web
 
+import com.netcompss.walight.model.WaCallDirection
+import com.netcompss.walight.model.WaCallPhase
+import com.netcompss.walight.model.WaCallState
 import com.netcompss.walight.model.WaChat
 import com.netcompss.walight.model.WaMessage
 
@@ -38,6 +41,40 @@ object WaBridgeParser {
                 isOutgoing = obj["isOutgoing"] == "true"
             )
         }
+    }
+
+    fun parseCallState(json: String): WaCallState {
+        val obj = parseSingleObject(json)
+        val phase = when (obj["state"]?.uppercase()) {
+            "CALLING" -> WaCallPhase.CALLING
+            "RINGING" -> WaCallPhase.RINGING
+            "CONNECTING" -> WaCallPhase.CONNECTING
+            "ACTIVE" -> WaCallPhase.ACTIVE
+            "ENDED" -> WaCallPhase.ENDED
+            else -> WaCallPhase.IDLE
+        }
+        val direction = when (obj["direction"]?.uppercase()) {
+            "OUTGOING" -> WaCallDirection.OUTGOING
+            "INCOMING" -> WaCallDirection.INCOMING
+            else -> WaCallDirection.NONE
+        }
+        return WaCallState(
+            seq = obj["seq"]?.toLongOrNull() ?: 0L,
+            phase = phase,
+            callId = obj["callId"].orEmpty(),
+            peerJid = obj["peerJID"].orEmpty(),
+            peerName = obj["peerName"].orEmpty(),
+            direction = direction,
+            isMuted = obj["isMuted"] == "true",
+            isRemoteMuted = obj["isRemoteMuted"] == "true",
+            isVideo = obj["isVideo"] == "true",
+            error = obj["error"].orEmpty(),
+            endReason = obj["endReason"].orEmpty(),
+            startedAtMs = obj["startedAt"]?.toLongOrNull() ?: 0L,
+            audioPort = obj["audioPort"]?.toIntOrNull() ?: 18736,
+            sampleRate = obj["sampleRate"]?.toIntOrNull() ?: 16000,
+            frameSamples = obj["frameSamples"]?.toIntOrNull() ?: 960
+        )
     }
 
     fun parseSingleObject(json: String): Map<String, String> {

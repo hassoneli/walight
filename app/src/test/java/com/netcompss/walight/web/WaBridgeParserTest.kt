@@ -1,5 +1,7 @@
 package com.netcompss.walight.web
 
+import com.netcompss.walight.model.WaCallDirection
+import com.netcompss.walight.model.WaCallPhase
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -53,5 +55,29 @@ class WaBridgeParserTest {
         val raw = "It's a \"test\"\\path\nline2"
         val escaped = WaBridgeParser.escapeJsString(raw)
         assertEquals("It\\'s a \\\"test\\\"\\\\path\\nline2", escaped)
+    }
+
+    @Test
+    fun parseCallState_parsesActiveAndEndedPayloads() {
+        val activeJson = """
+            {"seq":7,"state":"ACTIVE","callId":"ABC123","peerJID":"15551234567@s.whatsapp.net","peerName":"Alice","direction":"INCOMING","isMuted":true,"isRemoteMuted":false,"isVideo":false,"error":"","endReason":"","startedAt":1700000000000,"audioPort":18736,"sampleRate":16000,"frameSamples":960}
+        """.trimIndent()
+        val active = WaBridgeParser.parseCallState(activeJson)
+        assertEquals(7L, active.seq)
+        assertEquals(WaCallPhase.ACTIVE, active.phase)
+        assertEquals("ABC123", active.callId)
+        assertEquals("Alice", active.peerName)
+        assertEquals(WaCallDirection.INCOMING, active.direction)
+        assertTrue(active.isMuted)
+        assertFalse(active.isRemoteMuted)
+        assertEquals(1700000000000L, active.startedAtMs)
+        assertEquals(18736, active.audioPort)
+        assertEquals(16000, active.sampleRate)
+        assertEquals(960, active.frameSamples)
+
+        val endedJson = """{"seq":8,"state":"ENDED","endReason":"rejected","error":""}"""
+        val ended = WaBridgeParser.parseCallState(endedJson)
+        assertEquals(WaCallPhase.ENDED, ended.phase)
+        assertEquals("rejected", ended.endReason)
     }
 }

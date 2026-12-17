@@ -6,9 +6,13 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -17,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.navigation.NavType
 import androidx.navigation.navArgument
@@ -24,12 +29,16 @@ import androidx.wear.compose.navigation.SwipeDismissableNavHost
 import androidx.wear.compose.navigation.composable
 import androidx.wear.compose.navigation.rememberSwipeDismissableNavController
 import com.netcompss.walight.data.WaPreferences
+import com.netcompss.walight.model.WaCallPhase
 import com.netcompss.walight.model.WaConnectionState
+import com.netcompss.walight.service.WaCallService
 import com.netcompss.walight.service.WaNotificationHelper
 import com.netcompss.walight.service.WaWebMonitorService
 import com.netcompss.walight.ui.screens.ArchivedChatsScreen
+import com.netcompss.walight.ui.screens.CallScreen
 import com.netcompss.walight.ui.screens.ChatListScreen
 import com.netcompss.walight.ui.screens.ConversationScreen
+import com.netcompss.walight.ui.screens.ImagePickerScreen
 import com.netcompss.walight.ui.screens.LinkingScreen
 import com.netcompss.walight.ui.screens.SettingsScreen
 import com.netcompss.walight.ui.theme.WaLightTheme
@@ -46,6 +55,35 @@ class MainActivity : ComponentActivity() {
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* Service starts regardless; notifications show if granted */ }
+
+    private var pendingCallAction: (() -> Unit)? = null
+
+    private var pendingImageAction: (() -> Unit)? = null
+
+    private val imagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingImageAction
+        pendingImageAction = null
+        if (granted || hasImageReadPermission()) {
+            action?.invoke()
+        } else {
+            Toast.makeText(this, "Photo permission required to attach pictures", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val callPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true || hasRecordAudioPermission()
+        val action = pendingCallAction
+        pendingCallAction = null
+        if (micGranted) {
+            action?.invoke()
+        } else {
+            Toast.makeText(this, "Microphone permission required for calls", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,6 +103,26 @@ class MainActivity : ComponentActivity() {
                 WaLightApp(
                     controller = controller,
                     pendingDeepLinkChat = pendingDeepLinkChat,
+                    onKeepScreenOnChanged = { keepOn ->
+                        if (keepOn) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                    },
+                    onStartCall = { chatId, chatName ->
+                        runWithCallPermissions {
+                            controller.startCall(chatId, chatName)
+                        }
+                    },
+                    onAnswerCall = {
+                        runWithCallPermissions {
+                            controller.answerCall()
+                        }
+                    },
+                    onRequestImagePicker = { onGranted ->
+                        runWithImagePermission(onGranted)
+                    },
                     onToggleMonitoring = { enable ->
                         preferences.isBackgroundMonitorEnabled = enable
                         if (enable) {
@@ -95,10 +153,70 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        if (intent?.action == WaCallService.ACTION_ANSWER) {
+            runWithCallPermissions {
+                controller.answerCall()
+            }
+            return
+        }
         val chatId = intent?.getStringExtra(WaNotificationHelper.EXTRA_CHAT_ID)
         val chatName = intent?.getStringExtra(WaNotificationHelper.EXTRA_CHAT_NAME)
         if (!chatId.isNullOrBlank()) {
             pendingDeepLinkChat.value = chatId to (chatName ?: chatId)
+        }
+    }
+
+    private fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun imageReadPermission(): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+    }
+
+    private fun hasImageReadPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            imageReadPermission()
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun runWithImagePermission(action: () -> Unit) {
+        if (hasImageReadPermission()) {
+            action()
+        } else {
+            pendingImageAction = action
+            imagePermissionLauncher.launch(imageReadPermission())
+        }
+    }
+
+    private fun runWithCallPermissions(action: () -> Unit) {
+        val needed = mutableListOf<String>()
+        if (!hasRecordAudioPermission()) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (needed.isEmpty()) {
+            action()
+        } else {
+            pendingCallAction = action
+            callPermissionLauncher.launch(needed.toTypedArray())
         }
     }
 
@@ -119,6 +237,10 @@ class MainActivity : ComponentActivity() {
 private fun WaLightApp(
     controller: WaWebController,
     pendingDeepLinkChat: MutableStateFlow<Pair<String, String>?>,
+    onKeepScreenOnChanged: (Boolean) -> Unit,
+    onStartCall: (String, String) -> Unit,
+    onAnswerCall: () -> Unit,
+    onRequestImagePicker: (() -> Unit) -> Unit,
     onToggleMonitoring: (Boolean) -> Unit
 ) {
     val navController = rememberSwipeDismissableNavController()
@@ -133,6 +255,13 @@ private fun WaLightApp(
     val messages by controller.messages.collectAsState()
     val isMonitoring by controller.isMonitoring.collectAsState()
     val deepLinkChat by pendingDeepLinkChat.collectAsState()
+    val callState by controller.callState.collectAsState()
+    val isSpeakerEnabled by controller.isSpeakerEnabled.collectAsState()
+
+    val isInCall = callState.phase != WaCallPhase.IDLE
+    LaunchedEffect(callState.phase) {
+        onKeepScreenOnChanged(isInCall && callState.phase != WaCallPhase.ENDED)
+    }
 
     LaunchedEffect(deepLinkChat, connectionState) {
         val target = deepLinkChat
@@ -143,6 +272,7 @@ private fun WaLightApp(
         }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     SwipeDismissableNavHost(
         navController = navController,
         startDestination = "home"
@@ -210,8 +340,15 @@ private fun WaLightApp(
 
             ConversationScreen(
                 chatName = chatName,
+                canCall = !chatId.endsWith("@g.us"),
                 messages = messages,
                 sendStatusText = sendStatusText,
+                onCall = { onStartCall(chatId, chatName) },
+                onAttachImage = {
+                    onRequestImagePicker {
+                        navController.navigate("pick_image/${Uri.encode(chatId)}/${Uri.encode(chatName)}")
+                    }
+                },
                 onLoadOlder = {
                     sendStatusText = "Loading older…"
                     controller.loadOlderMessages(chatId)
@@ -220,6 +357,28 @@ private fun WaLightApp(
                     sendStatusText = "Sending…"
                     controller.sendMessage(chatId, text)
                 }
+            )
+        }
+
+        composable(
+            route = "pick_image/{chatId}/{chatName}",
+            arguments = listOf(
+                navArgument("chatId") { type = NavType.StringType },
+                navArgument("chatName") { type = NavType.StringType }
+            )
+        ) { backStackEntry ->
+            val chatId = Uri.decode(backStackEntry.arguments?.getString("chatId").orEmpty())
+            val chatName = Uri.decode(backStackEntry.arguments?.getString("chatName").orEmpty())
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+
+            ImagePickerScreen(
+                chatName = chatName,
+                onSendImage = { uri, caption ->
+                    Toast.makeText(ctx, "Sending photo…", Toast.LENGTH_SHORT).show()
+                    controller.sendImage(chatId, uri, caption)
+                    navController.popBackStack()
+                },
+                onCancel = { navController.popBackStack() }
             )
         }
 
@@ -256,5 +415,19 @@ private fun WaLightApp(
                 }
             )
         }
+    }
+
+    if (isInCall) {
+        CallScreen(
+            callState = callState,
+            isSpeakerEnabled = isSpeakerEnabled,
+            onAnswer = onAnswerCall,
+            onReject = { controller.rejectCall() },
+            onHangup = { controller.hangupCall() },
+            onToggleMute = { controller.setCallMuted(!callState.isMuted) },
+            onToggleSpeaker = { controller.toggleSpeaker() },
+            onDismissEnded = { controller.dismissEndedCall() }
+        )
+    }
     }
 }

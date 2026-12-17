@@ -17,12 +17,17 @@ import androidx.core.content.ContextCompat
 import com.netcompss.walight.MainActivity
 import com.netcompss.walight.R
 import com.netcompss.walight.model.NewMessageEvent
+import com.netcompss.walight.model.WaCallDirection
+import com.netcompss.walight.model.WaCallPhase
+import com.netcompss.walight.model.WaCallState
 
 object WaNotificationHelper {
 
     const val CHANNEL_SERVICE = "walight_monitor_service"
     const val CHANNEL_MESSAGES = "walight_incoming_messages"
+    const val CHANNEL_CALLS = "walight_voice_calls"
     const val FOREGROUND_NOTIFICATION_ID = 1001
+    const val CALL_NOTIFICATION_ID = 1002
 
     const val KEY_TEXT_REPLY = "key_walight_text_reply"
     const val EXTRA_CHAT_ID = "extra_chat_id"
@@ -58,8 +63,19 @@ object WaNotificationHelper {
             enableVibration(true)
         }
 
+        val callsChannel = NotificationChannel(
+            CHANNEL_CALLS,
+            context.getString(R.string.channel_calls_name),
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = context.getString(R.string.channel_calls_desc)
+            enableVibration(true)
+            setShowBadge(false)
+        }
+
         manager.createNotificationChannel(serviceChannel)
         manager.createNotificationChannel(messageChannel)
+        manager.createNotificationChannel(callsChannel)
     }
 
     fun buildForegroundNotification(context: Context, statusText: String): Notification {
@@ -158,6 +174,83 @@ object WaNotificationHelper {
             .build()
 
         NotificationManagerCompat.from(context).notify(notificationId, notification)
+    }
+
+    fun buildCallNotification(context: Context, state: WaCallState): Notification {
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            context,
+            CALL_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val peerTitle = state.peerName.ifBlank { state.peerJid.ifBlank { "WhatsApp Call" } }
+        val statusText = when (state.phase) {
+            WaCallPhase.RINGING -> if (state.direction == WaCallDirection.INCOMING) "Incoming voice call" else "Ringing…"
+            WaCallPhase.CALLING -> "Calling…"
+            WaCallPhase.CONNECTING -> "Connecting…"
+            WaCallPhase.ACTIVE -> if (state.isMuted) "On call (muted)" else "On call"
+            WaCallPhase.ENDED -> "Call ended"
+            WaCallPhase.IDLE -> "WhatsApp Call"
+        }
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_CALLS)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(peerTitle)
+            .setContentText(statusText)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .setContentIntent(contentPendingIntent)
+
+        if (state.phase == WaCallPhase.RINGING && state.direction == WaCallDirection.INCOMING) {
+            builder.setFullScreenIntent(contentPendingIntent, true)
+
+            val answerIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                action = WaCallService.ACTION_ANSWER
+            }
+            val answerPi = PendingIntent.getActivity(
+                context,
+                CALL_NOTIFICATION_ID + 1,
+                answerIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val rejectIntent = Intent(context, WaCallService::class.java).apply {
+                action = WaCallService.ACTION_REJECT
+            }
+            val rejectPi = PendingIntent.getService(
+                context,
+                CALL_NOTIFICATION_ID + 2,
+                rejectIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            builder.addAction(R.drawable.ic_notification, "Answer", answerPi)
+            builder.addAction(R.drawable.ic_notification, "Decline", rejectPi)
+        } else {
+            val hangupIntent = Intent(context, WaCallService::class.java).apply {
+                action = WaCallService.ACTION_HANGUP
+            }
+            val hangupPi = PendingIntent.getService(
+                context,
+                CALL_NOTIFICATION_ID + 3,
+                hangupIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(R.drawable.ic_notification, "End Call", hangupPi)
+        }
+
+        return builder.build()
     }
 
     fun cancelNotification(context: Context, notificationId: Int) {
