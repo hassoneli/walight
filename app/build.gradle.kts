@@ -32,7 +32,7 @@ android {
             isEnable = !isBundleTask
             reset()
             include("armeabi-v7a", "arm64-v8a", "x86_64")
-            isUniversalApk = false
+            isUniversalApk = true
         }
     }
 
@@ -43,8 +43,31 @@ android {
         }
     }
 
+    val keystorePath = (findProperty("WALIGHT_KEYSTORE_PATH") as String?)
+        ?: System.getenv("WALIGHT_KEYSTORE_PATH")
+    val keystorePassword = (findProperty("WALIGHT_KEYSTORE_PASSWORD") as String?)
+        ?: System.getenv("WALIGHT_KEYSTORE_PASSWORD")
+    val keyAliasName = (findProperty("WALIGHT_KEY_ALIAS") as String?)
+        ?: System.getenv("WALIGHT_KEY_ALIAS")
+    val keyPasswordValue = (findProperty("WALIGHT_KEY_PASSWORD") as String?)
+        ?: System.getenv("WALIGHT_KEY_PASSWORD")
+
+    signingConfigs {
+        if (!keystorePath.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = keystorePassword
+                keyAlias = keyAliasName
+                keyPassword = keyPasswordValue
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (!keystorePath.isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
