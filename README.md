@@ -7,9 +7,11 @@ Standalone Wear OS WhatsApp client (QR-code linked, 1:1 WhatsApp voice calling, 
 Get the latest signed APKs from the **[Releases page](https://github.com/hassoneli/walight/releases/latest)**:
 
 - **`walight-1.0.5-universal.apk`** — **Recommended** (works on every Wear OS watch; no need to check your watch's CPU architecture)
-- **`walight-1.0.5-arm64-v8a.apk`** — Smaller APK for 64-bit Wear OS watches (e.g., Galaxy Watch 7 / Ultra, Pixel Watch 3, OnePlus Watch 2 / 3)
-- **`walight-1.0.5-armeabi-v7a.apk`** — Smaller APK for 32-bit Wear OS watches (e.g., Galaxy Watch 4 / 5 / 6, Pixel Watch 1 / 2)
+- **`walight-1.0.5-armeabi-v7a.apk`** — Smaller APK for 32-bit Wear OS userspace watches (e.g., Samsung Galaxy Watch 4 / 5 / 6 / 7 / Ultra, Pixel Watch 1 / 2)
+- **`walight-1.0.5-arm64-v8a.apk`** — Smaller APK for 64-bit Wear OS userspace watches (e.g., Pixel Watch 3, OnePlus Watch 2 / 3)
 - **`walight-1.0.5-x86_64.apk`** — For Wear OS emulators
+
+*(Tip: Use [WearOS Installer](https://github.com/hassoneli/wearos_installer/releases/latest) — once connected, it displays your watch's exact CPU ABI automatically.)*
 
 ## How to Install on Your Wear OS Watch (Phone Only, No PC Needed)
 
