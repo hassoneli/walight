@@ -51,6 +51,7 @@ class WaWebController(private val appContext: Context) {
     private val newMessageDetector = NewMessageDetector()
     private val thumbCache = LruCache<String, Bitmap>(64)
     private val fullImageCache = LruCache<String, Bitmap>(8)
+    private val audioFileCache = LruCache<String, File>(32)
 
     @Volatile
     private var started = false
@@ -540,6 +541,84 @@ class WaWebController(private val appContext: Context) {
         return scaled
     }
 
+    suspend fun fetchAudioFile(chatId: String, msgId: String): Result<File> = withContext(Dispatchers.IO) {
+        val cacheKey = "$chatId|$msgId"
+        audioFileCache.get(cacheKey)?.takeIf { it.exists() && it.length() > 0L }?.let {
+            return@withContext Result.success(it)
+        }
+
+        val encChat = URLEncoder.encode(chatId, "UTF-8")
+        val encMsg = URLEncoder.encode(msgId, "UTF-8")
+        val (code, mimeType, bytes) = httpGetBytesWithMime("/media/audio?chatId=$encChat&msgId=$encMsg", readTimeoutMs = 40_000)
+        if (code !in 200..299 || bytes == null || bytes.isEmpty()) {
+            val errJson = bytes?.toString(Charsets.UTF_8).orEmpty()
+            val errMsg = WaBridgeParser.parseSingleObject(errJson)["error"]?.ifBlank { null }
+                ?: "Could not download voice message"
+            return@withContext Result.failure(IllegalStateException(errMsg))
+        }
+
+        val ext = when {
+            mimeType.contains("mp4", ignoreCase = true) || mimeType.contains("m4a", ignoreCase = true) -> ".m4a"
+            mimeType.contains("mpeg", ignoreCase = true) || mimeType.contains("mp3", ignoreCase = true) -> ".mp3"
+            else -> ".ogg"
+        }
+        val dir = File(appContext.cacheDir, "wa_audio").apply { mkdirs() }
+        val safeName = "aud_${cacheKey.hashCode().toUInt().toString(16)}$ext"
+        val outFile = File(dir, safeName)
+        outFile.writeBytes(bytes)
+        audioFileCache.put(cacheKey, outFile)
+        Result.success(outFile)
+    }
+
+    fun sendAudio(
+        chatId: String,
+        audioFile: File,
+        mimeType: String,
+        durationSeconds: Int,
+        waveform: ByteArray
+    ): String {
+        val requestId = UUID.randomUUID().toString()
+        scope.launch {
+            try {
+                if (!audioFile.exists() || audioFile.length() == 0L) {
+                    _sendResults.tryEmit(WaSendResult(requestId, false, "Empty recording"))
+                    return@launch
+                }
+                val bytes = audioFile.readBytes()
+                val dataB64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                val waveB64 = Base64.encodeToString(waveform, Base64.NO_WRAP)
+                val payload = buildString(dataB64.length + waveB64.length + 256) {
+                    append("""{"chatId":"""")
+                    append(WaBridgeParser.escapeJsString(chatId))
+                    append("""","mimeType":"""")
+                    append(WaBridgeParser.escapeJsString(mimeType))
+                    append("""","seconds":""")
+                    append(durationSeconds.coerceAtLeast(1))
+                    append(""","ptt":true,"data":"""")
+                    append(dataB64)
+                    append("""","waveform":"""")
+                    append(waveB64)
+                    append(""""}""")
+                }
+                val resp = httpPost("/send-audio", payload, readTimeoutMs = 50_000)
+                val parsed = if (resp != null) WaBridgeParser.parseSingleObject(resp) else emptyMap()
+                val ok = parsed["ok"] == "true"
+                val error = parsed["error"]?.ifBlank { null }
+                _sendResults.tryEmit(WaSendResult(requestId, ok, error ?: if (!ok) "Voice send failed" else null))
+                if (ok) {
+                    fetchMessages(chatId)
+                    fetchChats()
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "sendAudio failed", t)
+                _sendResults.tryEmit(WaSendResult(requestId, false, t.message ?: "Voice send failed"))
+            } finally {
+                runCatching { audioFile.delete() }
+            }
+        }
+        return requestId
+    }
+
     fun requestPhoneLink(phoneNumber: String) {
         val cleaned = phoneNumber.trim()
         if (cleaned.isEmpty()) return
@@ -588,6 +667,8 @@ class WaWebController(private val appContext: Context) {
             lastQrContent = ""
             thumbCache.evictAll()
             fullImageCache.evictAll()
+            audioFileCache.evictAll()
+            runCatching { File(appContext.cacheDir, "wa_audio").deleteRecursively() }
             _connectionState.value = WaConnectionState.LOADING
             _statusDetail.value = "Clearing session…"
             httpPost("/logout", "{}")
@@ -628,6 +709,11 @@ class WaWebController(private val appContext: Context) {
     }
 
     private fun httpGetBytes(path: String, readTimeoutMs: Int = 15000): Pair<Int, ByteArray?> {
+        val (code, _, bytes) = httpGetBytesWithMime(path, readTimeoutMs)
+        return code to bytes
+    }
+
+    private fun httpGetBytesWithMime(path: String, readTimeoutMs: Int = 15000): Triple<Int, String, ByteArray?> {
         return try {
             val conn = (URL("$BASE_URL$path").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -636,15 +722,16 @@ class WaWebController(private val appContext: Context) {
             }
             try {
                 val code = conn.responseCode
+                val mime = conn.contentType.orEmpty()
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val bytes = stream?.use { it.readBytes() }
-                code to bytes
+                Triple(code, mime, bytes)
             } finally {
                 conn.disconnect()
             }
         } catch (e: Exception) {
             Log.d(TAG, "GET bytes $path failed: ${e.message}")
-            -1 to null
+            Triple(-1, "", null)
         }
     }
 

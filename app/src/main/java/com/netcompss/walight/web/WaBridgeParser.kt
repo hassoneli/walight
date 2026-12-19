@@ -33,14 +33,18 @@ object WaBridgeParser {
         return items.mapIndexedNotNull { idx, obj ->
             val text = obj["text"].orEmpty()
             val hasImage = obj["hasImage"] == "true"
-            if (text.isBlank() && !hasImage) return@mapIndexedNotNull null
+            val hasAudio = obj["hasAudio"] == "true"
+            val audioSeconds = obj["audioSeconds"]?.toIntOrNull() ?: 0
+            if (text.isBlank() && !hasImage && !hasAudio) return@mapIndexedNotNull null
             WaMessage(
                 id = obj["id"]?.ifBlank { "msg_$idx" } ?: "msg_$idx",
                 sender = obj["sender"].orEmpty(),
-                text = text.ifBlank { "[Photo]" },
+                text = text.ifBlank { if (hasAudio) "[Voice Message]" else "[Photo]" },
                 time = obj["time"].orEmpty(),
                 isOutgoing = obj["isOutgoing"] == "true",
-                hasImage = hasImage
+                hasImage = hasImage,
+                hasAudio = hasAudio,
+                audioSeconds = audioSeconds
             )
         }
     }

@@ -1,3 +1,8 @@
+1.0.7
+-----
+* Added inline voice message playback in chats (play/pause, progress bar, duration, on-demand encrypted audio download & caching).
+* Added voice message recording and sending (OGG/Opus native WhatsApp PTT format with live waveform bars, duration, optional preview before sending, or 1-tap Send).
+
 1.0.6
 -----
 * Added inline photo thumbnails in chats and a full-screen Wear OS image viewer with pinch-to-zoom, double-tap zoom, and rotary bezel/crown zoom.

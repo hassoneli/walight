@@ -17,11 +17,16 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const maxMediaCacheBytes = 40 << 20 // 40 MB cap on watch storage
+const (
+	maxMediaCacheBytes = 40 << 20 // 40 MB cap on watch storage
+	mediaKindImage     = "image"
+	mediaKindAudio     = "audio"
+)
 
 type MediaRecord struct {
 	ChatID     string
 	MsgID      string
+	Kind       string
 	MimeType   string
 	ThumbBytes []byte
 	ProtoBytes []byte
@@ -54,16 +59,27 @@ func (b *Bridge) mediaDir() string {
 	return filepath.Join(b.dataDir, "media")
 }
 
-func (b *Bridge) mediaFilePathFor(chatID, msgID, mimeType string) string {
-	sum := sha256.Sum256([]byte(chatID + "|" + msgID))
-	ext := ".img"
-	switch strings.ToLower(strings.TrimSpace(mimeType)) {
-	case "image/jpeg", "image/jpg":
+func (b *Bridge) mediaFilePathFor(chatID, msgID, kind, mimeType string) string {
+	sum := sha256.Sum256([]byte(chatID + "|" + msgID + "|" + kind))
+	ext := ".bin"
+	lower := strings.ToLower(strings.TrimSpace(mimeType))
+	switch {
+	case strings.Contains(lower, "jpeg") || strings.Contains(lower, "jpg"):
 		ext = ".jpg"
-	case "image/png":
+	case strings.Contains(lower, "png"):
 		ext = ".png"
-	case "image/webp":
+	case strings.Contains(lower, "webp"):
 		ext = ".webp"
+	case strings.Contains(lower, "ogg") || strings.Contains(lower, "opus"):
+		ext = ".ogg"
+	case strings.Contains(lower, "mp4") || strings.Contains(lower, "m4a") || strings.Contains(lower, "aac"):
+		ext = ".m4a"
+	case strings.Contains(lower, "mpeg") || strings.Contains(lower, "mp3"):
+		ext = ".mp3"
+	case kind == mediaKindImage:
+		ext = ".img"
+	case kind == mediaKindAudio:
+		ext = ".ogg"
 	}
 	return filepath.Join(b.mediaDir(), hex.EncodeToString(sum[:12])+ext)
 }
@@ -99,6 +115,14 @@ func extractImageMessage(msg *waE2E.Message) *waE2E.ImageMessage {
 	return inner.GetImageMessage()
 }
 
+func extractAudioMessage(msg *waE2E.Message) *waE2E.AudioMessage {
+	inner := unwrapInnerMessage(msg)
+	if inner == nil {
+		return nil
+	}
+	return inner.GetAudioMessage()
+}
+
 func (b *Bridge) recordImageMediaLocked(chatID, msgID string, imgMsg *waE2E.ImageMessage, preloadedBytes []byte) {
 	if chatID == "" || msgID == "" || imgMsg == nil {
 		return
@@ -108,7 +132,6 @@ func (b *Bridge) recordImageMediaLocked(chatID, msgID string, imgMsg *waE2E.Imag
 		mime = "image/jpeg"
 	}
 
-	// Store compact protobuf without duplicating JPEGThumbnail inside proto_bytes
 	metaCopy, ok := proto.Clone(imgMsg).(*waE2E.ImageMessage)
 	var protoBytes []byte
 	if ok && metaCopy != nil {
@@ -121,6 +144,26 @@ func (b *Bridge) recordImageMediaLocked(chatID, msgID string, imgMsg *waE2E.Imag
 		thumbBytes = append([]byte(nil), rawThumb...)
 	}
 
+	b.saveMediaRecordLocked(chatID, msgID, mediaKindImage, mime, thumbBytes, protoBytes, preloadedBytes)
+}
+
+func (b *Bridge) recordAudioMediaLocked(chatID, msgID string, audioMsg *waE2E.AudioMessage, preloadedBytes []byte) {
+	if chatID == "" || msgID == "" || audioMsg == nil {
+		return
+	}
+	mime := strings.TrimSpace(audioMsg.GetMimetype())
+	if mime == "" {
+		mime = "audio/ogg; codecs=opus"
+	}
+
+	protoBytes, _ := proto.Marshal(audioMsg)
+	b.saveMediaRecordLocked(chatID, msgID, mediaKindAudio, mime, nil, protoBytes, preloadedBytes)
+}
+
+func (b *Bridge) saveMediaRecordLocked(
+	chatID, msgID, kind, mime string,
+	thumbBytes, protoBytes, preloadedBytes []byte,
+) {
 	key := mediaKey(chatID, msgID)
 	existing := b.media[key]
 	filePath := ""
@@ -135,7 +178,7 @@ func (b *Bridge) recordImageMediaLocked(chatID, msgID string, imgMsg *waE2E.Imag
 	}
 
 	if len(preloadedBytes) > 0 {
-		targetPath := b.mediaFilePathFor(chatID, msgID, mime)
+		targetPath := b.mediaFilePathFor(chatID, msgID, kind, mime)
 		if err := os.MkdirAll(b.mediaDir(), 0o700); err == nil {
 			if err := os.WriteFile(targetPath, preloadedBytes, 0o600); err == nil {
 				filePath = targetPath
@@ -147,6 +190,7 @@ func (b *Bridge) recordImageMediaLocked(chatID, msgID string, imgMsg *waE2E.Imag
 	rec := &MediaRecord{
 		ChatID:     chatID,
 		MsgID:      msgID,
+		Kind:       kind,
 		MimeType:   mime,
 		ThumbBytes: thumbBytes,
 		ProtoBytes: protoBytes,
@@ -160,16 +204,21 @@ func (b *Bridge) saveMediaAsync(rec MediaRecord) {
 	if b.cacheDB == nil || rec.ChatID == "" || rec.MsgID == "" {
 		return
 	}
+	kind := rec.Kind
+	if kind == "" {
+		kind = mediaKindImage
+	}
 	b.enqueueDBWrite(func() {
 		_, _ = b.cacheDB.Exec(
-			`INSERT INTO message_media (chat_id, msg_id, mime_type, thumb_bytes, proto_bytes, file_path)
-			 VALUES (?, ?, ?, ?, ?, ?)
+			`INSERT INTO message_media (chat_id, msg_id, media_kind, mime_type, thumb_bytes, proto_bytes, file_path)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(chat_id, msg_id) DO UPDATE SET
+			   media_kind = CASE WHEN excluded.media_kind != '' THEN excluded.media_kind ELSE message_media.media_kind END,
 			   mime_type = CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE message_media.mime_type END,
 			   thumb_bytes = CASE WHEN length(excluded.thumb_bytes) > 0 THEN excluded.thumb_bytes ELSE message_media.thumb_bytes END,
 			   proto_bytes = CASE WHEN length(excluded.proto_bytes) > 0 THEN excluded.proto_bytes ELSE message_media.proto_bytes END,
 			   file_path = CASE WHEN excluded.file_path != '' THEN excluded.file_path ELSE message_media.file_path END`,
-			rec.ChatID, rec.MsgID, rec.MimeType, rec.ThumbBytes, rec.ProtoBytes, rec.FilePath,
+			rec.ChatID, rec.MsgID, kind, rec.MimeType, rec.ThumbBytes, rec.ProtoBytes, rec.FilePath,
 		)
 	})
 }
@@ -181,7 +230,6 @@ func (b *Bridge) findMediaRecord(chatID, msgID string) *MediaRecord {
 		copyRec := *rec
 		return &copyRec
 	}
-	// Check JID alias pair (e.g., @lid vs @s.whatsapp.net)
 	if alt, ok := b.jidPairs[chatID]; ok && alt != "" {
 		if rec, ok := b.media[mediaKey(alt, msgID)]; ok && rec != nil {
 			copyRec := *rec
@@ -192,14 +240,26 @@ func (b *Bridge) findMediaRecord(chatID, msgID string) *MediaRecord {
 }
 
 func (b *Bridge) getOrDownloadImage(chatID, msgID string) ([]byte, string, error) {
+	return b.getOrDownloadMedia(chatID, msgID, mediaKindImage)
+}
+
+func (b *Bridge) getOrDownloadAudio(chatID, msgID string) ([]byte, string, error) {
+	return b.getOrDownloadMedia(chatID, msgID, mediaKindAudio)
+}
+
+func (b *Bridge) getOrDownloadMedia(chatID, msgID, expectedKind string) ([]byte, string, error) {
 	rec := b.findMediaRecord(chatID, msgID)
 	if rec == nil {
-		return nil, "", fmt.Errorf("image metadata not found")
+		return nil, "", fmt.Errorf("%s metadata not found", expectedKind)
 	}
 
 	mime := rec.MimeType
 	if mime == "" {
-		mime = "image/jpeg"
+		if expectedKind == mediaKindAudio {
+			mime = "audio/ogg; codecs=opus"
+		} else {
+			mime = "image/jpeg"
+		}
 	}
 
 	if rec.FilePath != "" {
@@ -209,10 +269,10 @@ func (b *Bridge) getOrDownloadImage(chatID, msgID string) ([]byte, string, error
 	}
 
 	if len(rec.ProtoBytes) == 0 {
-		if len(rec.ThumbBytes) > 0 {
+		if expectedKind == mediaKindImage && len(rec.ThumbBytes) > 0 {
 			return rec.ThumbBytes, "image/jpeg", nil
 		}
-		return nil, "", fmt.Errorf("image cannot be downloaded")
+		return nil, "", fmt.Errorf("%s cannot be downloaded", expectedKind)
 	}
 
 	key := mediaKey(rec.ChatID, rec.MsgID)
@@ -241,32 +301,47 @@ func (b *Bridge) getOrDownloadImage(chatID, msgID string) ([]byte, string, error
 		return nil, "", call.err
 	}
 
-	var imgMsg waE2E.ImageMessage
-	if err := proto.Unmarshal(rec.ProtoBytes, &imgMsg); err != nil {
-		call.err = fmt.Errorf("invalid image metadata: %w", err)
-		return nil, "", call.err
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 
-	data, err := client.Download(ctx, &imgMsg)
+	var (
+		data []byte
+		err  error
+	)
+	if expectedKind == mediaKindAudio {
+		var audioMsg waE2E.AudioMessage
+		if uErr := proto.Unmarshal(rec.ProtoBytes, &audioMsg); uErr != nil {
+			call.err = fmt.Errorf("invalid audio metadata: %w", uErr)
+			return nil, "", call.err
+		}
+		data, err = client.Download(ctx, &audioMsg)
+	} else {
+		var imgMsg waE2E.ImageMessage
+		if uErr := proto.Unmarshal(rec.ProtoBytes, &imgMsg); uErr != nil {
+			call.err = fmt.Errorf("invalid image metadata: %w", uErr)
+			return nil, "", call.err
+		}
+		data, err = client.Download(ctx, &imgMsg)
+	}
+
 	if err != nil {
-		logi("image download failed chat=%s msg=%s err=%v", rec.ChatID, rec.MsgID, err)
+		logi("%s download failed chat=%s msg=%s err=%v", expectedKind, rec.ChatID, rec.MsgID, err)
 		call.err = fmt.Errorf("download failed: %w", err)
 		return nil, "", call.err
 	}
 	if len(data) == 0 {
-		call.err = fmt.Errorf("empty image payload")
+		call.err = fmt.Errorf("empty %s payload", expectedKind)
 		return nil, "", call.err
 	}
 
-	detectedMime := http.DetectContentType(data)
-	if strings.HasPrefix(detectedMime, "image/") {
-		mime = detectedMime
+	if expectedKind == mediaKindImage {
+		detectedMime := http.DetectContentType(data)
+		if strings.HasPrefix(detectedMime, "image/") {
+			mime = detectedMime
+		}
 	}
 
-	targetPath := b.mediaFilePathFor(rec.ChatID, rec.MsgID, mime)
+	targetPath := b.mediaFilePathFor(rec.ChatID, rec.MsgID, expectedKind, mime)
 	if err := os.MkdirAll(b.mediaDir(), 0o700); err == nil {
 		if err := os.WriteFile(targetPath, data, 0o600); err == nil {
 			b.mu.Lock()
@@ -338,14 +413,13 @@ func (b *Bridge) registerMediaRoutes(mux *http.ServeMux) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
-		// Prefer inline thumbnail for fast chat scrolling; fall back to cached full image
 		if len(rec.ThumbBytes) > 0 {
 			w.Header().Set("Content-Type", "image/jpeg")
 			w.Header().Set("Cache-Control", "private, max-age=86400")
 			_, _ = w.Write(rec.ThumbBytes)
 			return
 		}
-		if rec.FilePath != "" {
+		if rec.FilePath != "" && rec.Kind != mediaKindAudio {
 			if data, err := os.ReadFile(rec.FilePath); err == nil && len(data) > 0 {
 				mime := rec.MimeType
 				if mime == "" {
@@ -364,6 +438,21 @@ func (b *Bridge) registerMediaRoutes(mux *http.ServeMux) {
 		chatID := r.URL.Query().Get("chatId")
 		msgID := r.URL.Query().Get("msgId")
 		data, mime, err := b.getOrDownloadImage(chatID, msgID)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			writeJSON(w, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", mime)
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+		_, _ = w.Write(data)
+	})
+
+	mux.HandleFunc("/media/audio", func(w http.ResponseWriter, r *http.Request) {
+		chatID := r.URL.Query().Get("chatId")
+		msgID := r.URL.Query().Get("msgId")
+		data, mime, err := b.getOrDownloadAudio(chatID, msgID)
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadGateway)

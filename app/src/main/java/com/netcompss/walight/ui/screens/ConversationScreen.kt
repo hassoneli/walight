@@ -23,14 +23,21 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,6 +52,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -56,6 +64,7 @@ import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
 import androidx.wear.compose.material.Button
 import androidx.wear.compose.material.ButtonDefaults
 import androidx.wear.compose.material.ChipDefaults
+import androidx.wear.compose.material.CircularProgressIndicator
 import androidx.wear.compose.material.CompactChip
 import androidx.wear.compose.material.Icon
 import androidx.wear.compose.material.PositionIndicator
@@ -63,12 +72,16 @@ import androidx.wear.compose.material.Scaffold
 import androidx.wear.compose.material.Text
 import androidx.wear.compose.material.TimeText
 import androidx.wear.input.RemoteInputIntentHelper
+import com.netcompss.walight.audio.WaVoicePlayer
+import com.netcompss.walight.model.WaAudioPlaybackState
 import com.netcompss.walight.model.WaMessage
+import com.netcompss.walight.model.formatAudioDuration
 import com.netcompss.walight.ui.theme.WaGreen
 import com.netcompss.walight.ui.theme.WaIncomingBubble
 import com.netcompss.walight.ui.theme.WaMutedText
 import com.netcompss.walight.ui.theme.WaOutgoingBubble
 import kotlinx.coroutines.launch
+import java.io.File
 
 private const val REMOTE_INPUT_KEY = "walight_reply_input"
 
@@ -89,15 +102,26 @@ fun ConversationScreen(
     messages: List<WaMessage>,
     sendStatusText: String?,
     loadThumbnail: suspend (String, String) -> Bitmap?,
+    fetchAudioFile: suspend (String, String) -> Result<File>,
     onViewImage: (WaMessage) -> Unit,
+    onRecordVoice: () -> Unit,
     onCall: () -> Unit,
     onAttachImage: () -> Unit,
     onLoadOlder: () -> Unit,
     onSendReply: (String) -> Unit
 ) {
+    val context = LocalContext.current
     val listState = rememberScalingLazyListState()
     val focusRequester = remember { FocusRequester() }
     val coroutineScope = rememberCoroutineScope()
+    val voicePlayer = remember(chatId) { WaVoicePlayer(context) }
+    val playbackState by voicePlayer.state.collectAsState()
+
+    DisposableEffect(voicePlayer) {
+        onDispose {
+            voicePlayer.release()
+        }
+    }
 
     val remoteInputLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -192,8 +216,17 @@ fun ConversationScreen(
                     MessageBubble(
                         chatId = chatId,
                         message = msg,
+                        playbackState = playbackState,
                         loadThumbnail = loadThumbnail,
-                        onViewImage = { onViewImage(msg) }
+                        onViewImage = { onViewImage(msg) },
+                        onToggleAudio = {
+                            voicePlayer.toggleMessage(
+                                chatId = chatId,
+                                msgId = msg.id,
+                                fallbackDurationSec = msg.audioSeconds,
+                                fetchAudioFile = fetchAudioFile
+                            )
+                        }
                     )
                 }
             }
@@ -216,11 +249,30 @@ fun ConversationScreen(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Button(
                             onClick = {
+                                voicePlayer.stop()
+                                onRecordVoice()
+                            },
+                            modifier = Modifier.size(42.dp),
+                            colors = ButtonDefaults.primaryButtonColors(
+                                backgroundColor = WaGreen,
+                                contentColor = Color.Black
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.GraphicEq,
+                                contentDescription = "Record Voice Message",
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                voicePlayer.stop()
                                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                                     putExtra(
                                         RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -230,16 +282,13 @@ fun ConversationScreen(
                                 }
                                 runCatching { voiceInputLauncher.launch(intent) }
                             },
-                            modifier = Modifier.size(44.dp),
-                            colors = ButtonDefaults.primaryButtonColors(
-                                backgroundColor = WaGreen,
-                                contentColor = Color.Black
-                            )
+                            modifier = Modifier.size(42.dp),
+                            colors = ButtonDefaults.secondaryButtonColors()
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Mic,
-                                contentDescription = "Voice Reply",
-                                modifier = Modifier.size(22.dp)
+                                contentDescription = "Dictate Text",
+                                modifier = Modifier.size(20.dp)
                             )
                         }
 
@@ -254,13 +303,13 @@ fun ConversationScreen(
                                 RemoteInputIntentHelper.putRemoteInputsExtra(intent, remoteInputs)
                                 runCatching { remoteInputLauncher.launch(intent) }
                             },
-                            modifier = Modifier.size(44.dp),
+                            modifier = Modifier.size(42.dp),
                             colors = ButtonDefaults.secondaryButtonColors()
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Keyboard,
                                 contentDescription = "Keyboard Reply",
-                                modifier = Modifier.size(22.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -270,21 +319,27 @@ fun ConversationScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Button(
-                            onClick = onAttachImage,
-                            modifier = Modifier.size(44.dp),
+                            onClick = {
+                                voicePlayer.stop()
+                                onAttachImage()
+                            },
+                            modifier = Modifier.size(42.dp),
                             colors = ButtonDefaults.secondaryButtonColors()
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Image,
                                 contentDescription = "Attach Photo",
-                                modifier = Modifier.size(22.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                         }
 
                         if (canCall) {
                             Button(
-                                onClick = onCall,
-                                modifier = Modifier.size(44.dp),
+                                onClick = {
+                                    voicePlayer.stop()
+                                    onCall()
+                                },
+                                modifier = Modifier.size(42.dp),
                                 colors = ButtonDefaults.secondaryButtonColors(
                                     contentColor = WaGreen
                                 )
@@ -292,7 +347,7 @@ fun ConversationScreen(
                                 Icon(
                                     imageVector = Icons.Default.Call,
                                     contentDescription = "Voice Call",
-                                    modifier = Modifier.size(22.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
@@ -331,8 +386,10 @@ fun ConversationScreen(
 private fun MessageBubble(
     chatId: String,
     message: WaMessage,
+    playbackState: WaAudioPlaybackState,
     loadThumbnail: suspend (String, String) -> Bitmap?,
-    onViewImage: () -> Unit
+    onViewImage: () -> Unit,
+    onToggleAudio: () -> Unit
 ) {
     val alignment = if (message.isOutgoing) Alignment.CenterEnd else Alignment.CenterStart
     val bubbleColor = if (message.isOutgoing) WaOutgoingBubble else WaIncomingBubble
@@ -421,6 +478,93 @@ private fun MessageBubble(
                         fontSize = 12.sp,
                         lineHeight = 15.sp
                     )
+                }
+            } else if (message.hasAudio) {
+                val isActive = playbackState.activeMessageId == message.id
+                val isLoading = isActive && playbackState.isLoading
+                val isPlaying = isActive && playbackState.isPlaying
+                val isError = playbackState.errorMessageId == message.id
+                val totalMs = when {
+                    isActive && playbackState.durationMs > 0 -> playbackState.durationMs
+                    message.audioSeconds > 0 -> message.audioSeconds * 1000
+                    else -> 0
+                }
+                val progress = if (isActive && totalMs > 0) {
+                    (playbackState.positionMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 3.dp)
+                        .clickable(onClick = onToggleAudio),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(WaGreen),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isLoading) {
+                            CircularProgressIndicator(
+                                indicatorColor = Color.Black,
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (isPlaying) "Pause" else "Play",
+                                tint = Color.Black,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(Color.White.copy(alpha = 0.25f))
+                        ) {
+                            if (progress > 0f) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(progress)
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(WaGreen)
+                                )
+                            }
+                        }
+
+                        val statusLabel = when {
+                            isLoading -> "Loading audio…"
+                            isError -> playbackState.errorMessage ?: "Tap to retry"
+                            isActive && totalMs > 0 ->
+                                "${formatAudioDuration(playbackState.positionMs / 1000)} / ${formatAudioDuration(totalMs / 1000)}"
+                            isActive -> formatAudioDuration(playbackState.positionMs / 1000)
+                            message.audioSeconds > 0 -> formatAudioDuration(message.audioSeconds)
+                            else -> "Voice message"
+                        }
+                        Text(
+                            text = statusLabel,
+                            color = if (isError) Color(0xFFFF8A80) else Color.White,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             } else {
                 Text(

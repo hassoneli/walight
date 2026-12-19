@@ -42,6 +42,7 @@ import com.netcompss.walight.ui.screens.ImagePickerScreen
 import com.netcompss.walight.ui.screens.ImageViewerScreen
 import com.netcompss.walight.ui.screens.LinkingScreen
 import com.netcompss.walight.ui.screens.SettingsScreen
+import com.netcompss.walight.ui.screens.VoiceRecorderScreen
 import com.netcompss.walight.ui.theme.WaLightTheme
 import com.netcompss.walight.web.WaWebController
 import kotlinx.coroutines.delay
@@ -60,6 +61,20 @@ class MainActivity : ComponentActivity() {
     private var pendingCallAction: (() -> Unit)? = null
 
     private var pendingImageAction: (() -> Unit)? = null
+
+    private var pendingMicAction: (() -> Unit)? = null
+
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingMicAction
+        pendingMicAction = null
+        if (granted || hasRecordAudioPermission()) {
+            action?.invoke()
+        } else {
+            Toast.makeText(this, "Microphone permission required for voice messages", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     private val imagePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -123,6 +138,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestImagePicker = { onGranted ->
                         runWithImagePermission(onGranted)
+                    },
+                    onRequestVoiceRecorder = { onGranted ->
+                        runWithMicPermission(onGranted)
                     },
                     onToggleMonitoring = { enable ->
                         preferences.isBackgroundMonitorEnabled = enable
@@ -198,6 +216,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun runWithMicPermission(action: () -> Unit) {
+        if (hasRecordAudioPermission()) {
+            action()
+        } else {
+            pendingMicAction = action
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     private fun runWithCallPermissions(action: () -> Unit) {
         val needed = mutableListOf<String>()
         if (!hasRecordAudioPermission()) {
@@ -242,6 +269,7 @@ private fun WaLightApp(
     onStartCall: (String, String) -> Unit,
     onAnswerCall: () -> Unit,
     onRequestImagePicker: (() -> Unit) -> Unit,
+    onRequestVoiceRecorder: (() -> Unit) -> Unit,
     onToggleMonitoring: (Boolean) -> Unit
 ) {
     val navController = rememberSwipeDismissableNavController()
@@ -260,8 +288,9 @@ private fun WaLightApp(
     val isSpeakerEnabled by controller.isSpeakerEnabled.collectAsState()
 
     val isInCall = callState.phase != WaCallPhase.IDLE
-    LaunchedEffect(callState.phase) {
-        onKeepScreenOnChanged(isInCall && callState.phase != WaCallPhase.ENDED)
+    var isRecordingVoice by remember { mutableStateOf(false) }
+    LaunchedEffect(callState.phase, isRecordingVoice) {
+        onKeepScreenOnChanged((isInCall && callState.phase != WaCallPhase.ENDED) || isRecordingVoice)
     }
 
     LaunchedEffect(deepLinkChat, connectionState) {
@@ -346,12 +375,18 @@ private fun WaLightApp(
                 messages = messages,
                 sendStatusText = sendStatusText,
                 loadThumbnail = { cid, mid -> controller.loadMessageThumbnail(cid, mid) },
+                fetchAudioFile = { cid, mid -> controller.fetchAudioFile(cid, mid) },
                 onViewImage = { msg ->
                     val route = "view_image/${Uri.encode(chatId)}/${Uri.encode(msg.id)}" +
                         "?caption=${Uri.encode(msg.imageCaption)}" +
                         "&sender=${Uri.encode(msg.sender)}" +
                         "&time=${Uri.encode(msg.time)}"
                     navController.navigate(route)
+                },
+                onRecordVoice = {
+                    onRequestVoiceRecorder {
+                        navController.navigate("record_voice/${Uri.encode(chatId)}/${Uri.encode(chatName)}")
+                    }
                 },
                 onCall = { onStartCall(chatId, chatName) },
                 onAttachImage = {
@@ -423,6 +458,39 @@ private fun WaLightApp(
                 onSendImage = { uri, caption ->
                     Toast.makeText(ctx, "Sending photo…", Toast.LENGTH_SHORT).show()
                     controller.sendImage(chatId, uri, caption)
+                    navController.popBackStack()
+                },
+                onCancel = { navController.popBackStack() }
+            )
+        }
+
+        composable(
+            route = "record_voice/{chatId}/{chatName}",
+            arguments = listOf(
+                navArgument("chatId") { type = NavType.StringType },
+                navArgument("chatName") { type = NavType.StringType }
+            )
+        ) { backStackEntry ->
+            val chatId = Uri.decode(backStackEntry.arguments?.getString("chatId").orEmpty())
+            val chatName = Uri.decode(backStackEntry.arguments?.getString("chatName").orEmpty())
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+
+            DisposableEffect(Unit) {
+                isRecordingVoice = true
+                onDispose { isRecordingVoice = false }
+            }
+
+            VoiceRecorderScreen(
+                chatName = chatName,
+                onSendVoice = { note ->
+                    Toast.makeText(ctx, "Sending voice note…", Toast.LENGTH_SHORT).show()
+                    controller.sendAudio(
+                        chatId = chatId,
+                        audioFile = note.file,
+                        mimeType = note.mimeType,
+                        durationSeconds = note.durationSeconds,
+                        waveform = note.waveform
+                    )
                     navController.popBackStack()
                 },
                 onCancel = { navController.popBackStack() }

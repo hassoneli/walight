@@ -51,13 +51,15 @@ type ChatDTO struct {
 }
 
 type MessageDTO struct {
-	ID         string `json:"id"`
-	Sender     string `json:"sender"`
-	Text       string `json:"text"`
-	Time       string `json:"time"`
-	IsOutgoing bool   `json:"isOutgoing"`
-	HasImage   bool   `json:"hasImage,omitempty"`
-	Timestamp  int64  `json:"-"`
+	ID           string `json:"id"`
+	Sender       string `json:"sender"`
+	Text         string `json:"text"`
+	Time         string `json:"time"`
+	IsOutgoing   bool   `json:"isOutgoing"`
+	HasImage     bool   `json:"hasImage,omitempty"`
+	HasAudio     bool   `json:"hasAudio,omitempty"`
+	AudioSeconds int    `json:"audioSeconds,omitempty"`
+	Timestamp    int64  `json:"-"`
 }
 
 type StateDTO struct {
@@ -162,11 +164,14 @@ func (b *Bridge) initCacheDB() {
 			is_outgoing INTEGER NOT NULL,
 			ts INTEGER NOT NULL,
 			has_image INTEGER NOT NULL DEFAULT 0,
+			has_audio INTEGER NOT NULL DEFAULT 0,
+			audio_seconds INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (chat_id, id)
 		);
 		CREATE TABLE IF NOT EXISTS message_media (
 			chat_id TEXT NOT NULL,
 			msg_id TEXT NOT NULL,
+			media_kind TEXT NOT NULL DEFAULT 'image',
 			mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
 			thumb_bytes BLOB,
 			proto_bytes BLOB,
@@ -178,8 +183,11 @@ func (b *Bridge) initCacheDB() {
 		);
 		CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, ts);
 	`)
-	// Idempotent schema upgrade for existing installs upgrading from <= 1.0.5
+	// Idempotent schema upgrades for existing installs upgrading from <= 1.0.6
 	_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN has_image INTEGER NOT NULL DEFAULT 0`)
+	_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN has_audio INTEGER NOT NULL DEFAULT 0`)
+	_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN audio_seconds INTEGER NOT NULL DEFAULT 0`)
+	_, _ = db.Exec(`ALTER TABLE message_media ADD COLUMN media_kind TEXT NOT NULL DEFAULT 'image'`)
 	b.cacheDB = db
 	b.cacheDB.SetMaxOpenConns(1)
 	b.dbWriteCh = make(chan func(), 4096)
@@ -242,19 +250,26 @@ func (b *Bridge) loadFromCacheDB() {
 		}
 	}
 
-	mediaRows, err := b.cacheDB.Query(`SELECT chat_id, msg_id, mime_type, thumb_bytes, proto_bytes, file_path FROM message_media`)
+	mediaRows, err := b.cacheDB.Query(`SELECT chat_id, msg_id, media_kind, mime_type, thumb_bytes, proto_bytes, file_path FROM message_media`)
 	if err == nil {
 		defer mediaRows.Close()
 		for mediaRows.Next() {
 			var rec MediaRecord
-			if err := mediaRows.Scan(&rec.ChatID, &rec.MsgID, &rec.MimeType, &rec.ThumbBytes, &rec.ProtoBytes, &rec.FilePath); err == nil {
+			if err := mediaRows.Scan(&rec.ChatID, &rec.MsgID, &rec.Kind, &rec.MimeType, &rec.ThumbBytes, &rec.ProtoBytes, &rec.FilePath); err == nil {
+				if rec.Kind == "" {
+					if strings.HasPrefix(strings.ToLower(rec.MimeType), "audio/") {
+						rec.Kind = mediaKindAudio
+					} else {
+						rec.Kind = mediaKindImage
+					}
+				}
 				copyRec := rec
 				b.media[mediaKey(rec.ChatID, rec.MsgID)] = &copyRec
 			}
 		}
 	}
 
-	mRows, err := b.cacheDB.Query(`SELECT id, chat_id, sender, text, time_str, is_outgoing, ts, has_image FROM messages ORDER BY ts ASC`)
+	mRows, err := b.cacheDB.Query(`SELECT id, chat_id, sender, text, time_str, is_outgoing, ts, has_image, has_audio, audio_seconds FROM messages ORDER BY ts ASC`)
 	if err == nil {
 		defer mRows.Close()
 		for mRows.Next() {
@@ -262,9 +277,12 @@ func (b *Bridge) loadFromCacheDB() {
 			var chatID string
 			var out int
 			var hasImg int
-			if err := mRows.Scan(&m.ID, &chatID, &m.Sender, &m.Text, &m.Time, &out, &m.Timestamp, &hasImg); err == nil {
+			var hasAud int
+			if err := mRows.Scan(&m.ID, &chatID, &m.Sender, &m.Text, &m.Time, &out, &m.Timestamp, &hasImg, &hasAud, &m.AudioSeconds); err == nil {
 				m.IsOutgoing = out != 0
-				m.HasImage = hasImg != 0 || b.media[mediaKey(chatID, m.ID)] != nil
+				rec := b.media[mediaKey(chatID, m.ID)]
+				m.HasImage = hasImg != 0 || (rec != nil && rec.Kind == mediaKindImage)
+				m.HasAudio = hasAud != 0 || (rec != nil && rec.Kind == mediaKindAudio)
 				copyM := m
 				b.messages[chatID] = append(b.messages[chatID], &copyM)
 			}
@@ -308,13 +326,19 @@ func (b *Bridge) saveMessageAsync(chatID string, m MessageDTO) {
 	if m.HasImage {
 		hasImg = 1
 	}
+	hasAud := 0
+	if m.HasAudio {
+		hasAud = 1
+	}
 	b.enqueueDBWrite(func() {
 		_, _ = b.cacheDB.Exec(
-			`INSERT INTO messages (id, chat_id, sender, text, time_str, is_outgoing, ts, has_image)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			`INSERT INTO messages (id, chat_id, sender, text, time_str, is_outgoing, ts, has_image, has_audio, audio_seconds)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(chat_id, id) DO UPDATE SET
-			   has_image = CASE WHEN excluded.has_image != 0 THEN 1 ELSE messages.has_image END`,
-			m.ID, chatID, m.Sender, m.Text, m.Time, out, m.Timestamp, hasImg,
+			   has_image = CASE WHEN excluded.has_image != 0 THEN 1 ELSE messages.has_image END,
+			   has_audio = CASE WHEN excluded.has_audio != 0 THEN 1 ELSE messages.has_audio END,
+			   audio_seconds = CASE WHEN excluded.audio_seconds > 0 THEN excluded.audio_seconds ELSE messages.audio_seconds END`,
+			m.ID, chatID, m.Sender, m.Text, m.Time, out, m.Timestamp, hasImg, hasAud, m.AudioSeconds,
 		)
 	})
 }
@@ -896,17 +920,27 @@ func (b *Bridge) ingestHistorySync(evt *events.HistorySync) {
 				sender = "You"
 			}
 			imgMsg := extractImageMessage(webMsg.GetMessage())
+			audioMsg := extractAudioMessage(webMsg.GetMessage())
+			audioSec := 0
+			if audioMsg != nil {
+				audioSec = int(audioMsg.GetSeconds())
+			}
 			dto := &MessageDTO{
-				ID:         msgID,
-				Sender:     sender,
-				Text:       text,
-				Time:       formatTimestamp(ts),
-				IsOutgoing: isFromMe,
-				HasImage:   imgMsg != nil,
-				Timestamp:  ts,
+				ID:           msgID,
+				Sender:       sender,
+				Text:         text,
+				Time:         formatTimestamp(ts),
+				IsOutgoing:   isFromMe,
+				HasImage:     imgMsg != nil,
+				HasAudio:     audioMsg != nil,
+				AudioSeconds: audioSec,
+				Timestamp:    ts,
 			}
 			if imgMsg != nil {
 				b.recordImageMediaLocked(jidStr, msgID, imgMsg, nil)
+			}
+			if audioMsg != nil {
+				b.recordAudioMediaLocked(jidStr, msgID, audioMsg, nil)
 			}
 			b.appendMessageLocked(jidStr, dto)
 			b.saveMessageAsync(jidStr, *dto)
@@ -982,17 +1016,27 @@ func (b *Bridge) ingestMessage(evt *events.Message) {
 	b.saveChatAsync(*chat)
 
 	imgMsg := extractImageMessage(evt.Message)
+	audioMsg := extractAudioMessage(evt.Message)
+	audioSec := 0
+	if audioMsg != nil {
+		audioSec = int(audioMsg.GetSeconds())
+	}
 	dto := &MessageDTO{
-		ID:         evt.Info.ID,
-		Sender:     senderName,
-		Text:       text,
-		Time:       formatTimestamp(ts),
-		IsOutgoing: isFromMe,
-		HasImage:   imgMsg != nil,
-		Timestamp:  ts,
+		ID:           evt.Info.ID,
+		Sender:       senderName,
+		Text:         text,
+		Time:         formatTimestamp(ts),
+		IsOutgoing:   isFromMe,
+		HasImage:     imgMsg != nil,
+		HasAudio:     audioMsg != nil,
+		AudioSeconds: audioSec,
+		Timestamp:    ts,
 	}
 	if imgMsg != nil {
 		b.recordImageMediaLocked(jidStr, evt.Info.ID, imgMsg, nil)
+	}
+	if audioMsg != nil {
+		b.recordAudioMediaLocked(jidStr, evt.Info.ID, audioMsg, nil)
 	}
 	b.appendMessageLocked(jidStr, dto)
 	b.saveMessageAsync(jidStr, *dto)
@@ -1030,6 +1074,12 @@ func (b *Bridge) appendMessageLocked(jidStr string, msg *MessageDTO) {
 		if existing.ID != "" && existing.ID == msg.ID {
 			if msg.HasImage && !existing.HasImage {
 				existing.HasImage = true
+			}
+			if msg.HasAudio && !existing.HasAudio {
+				existing.HasAudio = true
+			}
+			if msg.AudioSeconds > 0 && existing.AudioSeconds == 0 {
+				existing.AudioSeconds = msg.AudioSeconds
 			}
 			return
 		}
@@ -1223,6 +1273,93 @@ func (b *Bridge) sendImage(chatID, caption, mimeType string, width, height uint3
 		Timestamp:  ts,
 	}
 	b.recordImageMediaLocked(jidStr, resp.ID, imageMsg, data)
+	b.appendMessageLocked(jidStr, dto)
+	b.saveMessageAsync(jidStr, *dto)
+	return nil
+}
+
+func (b *Bridge) sendAudio(chatID, mimeType string, seconds uint32, ptt bool, data, waveform []byte) error {
+	if len(data) == 0 {
+		return fmt.Errorf("empty audio data")
+	}
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = "audio/ogg; codecs=opus"
+	}
+
+	b.mu.RLock()
+	client := b.client
+	b.mu.RUnlock()
+	if client == nil || !client.IsConnected() {
+		return fmt.Errorf("not connected to WhatsApp")
+	}
+
+	jid, err := types.ParseJID(chatID)
+	if err != nil {
+		return fmt.Errorf("invalid chat id: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	uploaded, err := client.Upload(ctx, data, whatsmeow.MediaAudio)
+	if err != nil {
+		return fmt.Errorf("upload failed: %w", err)
+	}
+
+	fileLen := uploaded.FileLength
+	audioMsg := &waE2E.AudioMessage{
+		Mimetype:      proto.String(mimeType),
+		URL:           &uploaded.URL,
+		DirectPath:    &uploaded.DirectPath,
+		MediaKey:      uploaded.MediaKey,
+		FileEncSHA256: uploaded.FileEncSHA256,
+		FileSHA256:    uploaded.FileSHA256,
+		FileLength:    &fileLen,
+		PTT:           proto.Bool(ptt),
+	}
+	if seconds > 0 {
+		s := seconds
+		audioMsg.Seconds = &s
+	}
+	if len(waveform) > 0 {
+		audioMsg.Waveform = waveform
+	}
+
+	resp, err := client.SendMessage(ctx, jid, &waE2E.Message{
+		AudioMessage: audioMsg,
+	})
+	if err != nil {
+		return err
+	}
+
+	ts := resp.Timestamp.Unix()
+	if ts == 0 {
+		ts = time.Now().Unix()
+	}
+
+	preview := "[Voice Message]"
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	jidStr := jid.ToNonAD().String()
+	if chat, ok := b.chats[jidStr]; ok {
+		chat.LastMessage = preview
+		chat.Time = formatTimestamp(ts)
+		chat.Timestamp = ts
+		chat.UnreadCount = 0
+		b.saveChatAsync(*chat)
+	}
+	dto := &MessageDTO{
+		ID:           resp.ID,
+		Sender:       "You",
+		Text:         preview,
+		Time:         formatTimestamp(ts),
+		IsOutgoing:   true,
+		HasAudio:     true,
+		AudioSeconds: int(seconds),
+		Timestamp:    ts,
+	}
+	b.recordAudioMediaLocked(jidStr, resp.ID, audioMsg, data)
 	b.appendMessageLocked(jidStr, dto)
 	b.saveMessageAsync(jidStr, *dto)
 	return nil
@@ -1426,6 +1563,27 @@ func (b *Bridge) startHTTP(port int) {
 			return
 		}
 		if err := b.sendImage(req.ChatID, req.Caption, req.MimeType, req.Width, req.Height, req.Data, req.Thumbnail); err != nil {
+			writeJSON(w, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]interface{}{"ok": true})
+	})
+
+	mux.HandleFunc("/send-audio", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+		var req struct {
+			ChatID   string `json:"chatId"`
+			MimeType string `json:"mimeType"`
+			Seconds  uint32 `json:"seconds"`
+			PTT      bool   `json:"ptt"`
+			Data     []byte `json:"data"`
+			Waveform []byte `json:"waveform"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		if err := b.sendAudio(req.ChatID, req.MimeType, req.Seconds, req.PTT, req.Data, req.Waveform); err != nil {
 			writeJSON(w, map[string]interface{}{"ok": false, "error": err.Error()})
 			return
 		}

@@ -1,7 +1,9 @@
 package com.netcompss.walight.web
 
+import com.netcompss.walight.audio.WaVoiceRecorder
 import com.netcompss.walight.model.WaCallDirection
 import com.netcompss.walight.model.WaCallPhase
+import com.netcompss.walight.model.formatAudioDuration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -102,5 +104,30 @@ class WaBridgeParserTest {
 
         assertFalse(messages[2].hasImage)
         assertEquals("Nice!", messages[2].imageCaption)
+    }
+
+    @Test
+    fun parseMessages_parsesAudioFlagAndDurationAndWaveform() {
+        val json = """
+            [
+              {"id":"aud1","sender":"Bob","text":"[Voice Message]","time":"12:05","isOutgoing":false,"hasAudio":true,"audioSeconds":14},
+              {"id":"aud2","sender":"You","text":"","time":"12:06","isOutgoing":true,"hasAudio":true,"audioSeconds":65}
+            ]
+        """.trimIndent()
+
+        val messages = WaBridgeParser.parseMessages(json)
+        assertEquals(2, messages.size)
+        assertTrue(messages[0].hasAudio)
+        assertEquals(14, messages[0].audioSeconds)
+        assertEquals("0:14", formatAudioDuration(messages[0].audioSeconds))
+
+        assertTrue(messages[1].hasAudio)
+        assertEquals("[Voice Message]", messages[1].text)
+        assertEquals(65, messages[1].audioSeconds)
+        assertEquals("1:05", formatAudioDuration(messages[1].audioSeconds))
+
+        val wave = WaVoiceRecorder.buildWaveform(listOf(0, 2000, 8000, 16000, 4000, 1000), 64)
+        assertEquals(64, wave.size)
+        assertTrue(wave.all { it.toInt() in 0..100 })
     }
 }

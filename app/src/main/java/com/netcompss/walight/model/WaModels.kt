@@ -24,7 +24,9 @@ data class WaMessage(
     val text: String,
     val time: String,
     val isOutgoing: Boolean,
-    val hasImage: Boolean = false
+    val hasImage: Boolean = false,
+    val hasAudio: Boolean = false,
+    val audioSeconds: Int = 0
 ) {
     val imageCaption: String
         get() {
@@ -36,6 +38,23 @@ data class WaMessage(
                 else -> trimmed
             }
         }
+}
+
+data class WaAudioPlaybackState(
+    val activeMessageId: String? = null,
+    val isLoading: Boolean = false,
+    val isPlaying: Boolean = false,
+    val positionMs: Int = 0,
+    val durationMs: Int = 0,
+    val errorMessageId: String? = null,
+    val errorMessage: String? = null
+)
+
+fun formatAudioDuration(totalSeconds: Int): String {
+    val clamped = totalSeconds.coerceAtLeast(0)
+    val mins = clamped / 60
+    val secs = clamped % 60
+    return "$mins:${secs.toString().padStart(2, '0')}"
 }
 
 data class WaSendResult(
