@@ -1285,6 +1285,11 @@ func (b *Bridge) sendAudio(chatID, mimeType string, seconds uint32, ptt bool, da
 	if strings.TrimSpace(mimeType) == "" {
 		mimeType = "audio/ogg; codecs=opus"
 	}
+	// WhatsApp mobile PTT players strictly require Ogg/Opus containers; fall back to non-PTT if non-Ogg
+	if ptt && (len(data) < 4 || string(data[:4]) != "OggS") {
+		logi("sendAudio: non-Ogg payload (%d bytes), disabling PTT flag", len(data))
+		ptt = false
+	}
 
 	b.mu.RLock()
 	client := b.client
@@ -1307,15 +1312,17 @@ func (b *Bridge) sendAudio(chatID, mimeType string, seconds uint32, ptt bool, da
 	}
 
 	fileLen := uploaded.FileLength
+	nowSec := time.Now().Unix()
 	audioMsg := &waE2E.AudioMessage{
-		Mimetype:      proto.String(mimeType),
-		URL:           &uploaded.URL,
-		DirectPath:    &uploaded.DirectPath,
-		MediaKey:      uploaded.MediaKey,
-		FileEncSHA256: uploaded.FileEncSHA256,
-		FileSHA256:    uploaded.FileSHA256,
-		FileLength:    &fileLen,
-		PTT:           proto.Bool(ptt),
+		Mimetype:          proto.String(mimeType),
+		URL:               &uploaded.URL,
+		DirectPath:        &uploaded.DirectPath,
+		MediaKey:          uploaded.MediaKey,
+		MediaKeyTimestamp: &nowSec,
+		FileEncSHA256:     uploaded.FileEncSHA256,
+		FileSHA256:        uploaded.FileSHA256,
+		FileLength:        &fileLen,
+		PTT:               proto.Bool(ptt),
 	}
 	if seconds > 0 {
 		s := seconds

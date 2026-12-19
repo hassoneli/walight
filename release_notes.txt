@@ -1,3 +1,7 @@
+1.0.8
+-----
+* Fixed outgoing voice messages failing to play on WhatsApp mobile ("something is wrong with the audio file") by replacing Android MediaRecorder OGG output with AudioRecord -> MediaCodec (c2.android.opus.encoder / libopus) -> strict RFC 7845 Ogg/Opus muxing.
+
 1.0.7
 -----
 * Added inline voice message playback in chats (play/pause, progress bar, duration, on-demand encrypted audio download & caching).
