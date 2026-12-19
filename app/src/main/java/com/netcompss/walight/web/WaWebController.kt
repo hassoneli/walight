@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
 import android.util.Log
+import android.util.LruCache
 import com.netcompss.walight.model.NewMessageEvent
 import com.netcompss.walight.model.WaCallPhase
 import com.netcompss.walight.model.WaCallState
@@ -26,6 +27,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
@@ -47,6 +49,8 @@ class WaWebController(private val appContext: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val newMessageDetector = NewMessageDetector()
+    private val thumbCache = LruCache<String, Bitmap>(64)
+    private val fullImageCache = LruCache<String, Bitmap>(8)
 
     @Volatile
     private var started = false
@@ -480,6 +484,62 @@ class WaWebController(private val appContext: Context) {
         return Bitmap.createScaledBitmap(src, newW, newH, true)
     }
 
+    suspend fun loadMessageThumbnail(chatId: String, msgId: String): Bitmap? = withContext(Dispatchers.IO) {
+        val cacheKey = "$chatId|$msgId"
+        thumbCache.get(cacheKey)?.let { return@withContext it }
+        fullImageCache.get(cacheKey)?.let { return@withContext it }
+
+        val encChat = URLEncoder.encode(chatId, "UTF-8")
+        val encMsg = URLEncoder.encode(msgId, "UTF-8")
+        val (code, bytes) = httpGetBytes("/media/thumb?chatId=$encChat&msgId=$encMsg", readTimeoutMs = 8_000)
+        if (code !in 200..299 || bytes == null || bytes.isEmpty()) return@withContext null
+
+        val bmp = decodeSampledBitmap(bytes, maxDim = 320) ?: return@withContext null
+        thumbCache.put(cacheKey, bmp)
+        bmp
+    }
+
+    suspend fun loadFullImage(chatId: String, msgId: String): Result<Bitmap> = withContext(Dispatchers.IO) {
+        val cacheKey = "$chatId|$msgId"
+        fullImageCache.get(cacheKey)?.let { return@withContext Result.success(it) }
+
+        val encChat = URLEncoder.encode(chatId, "UTF-8")
+        val encMsg = URLEncoder.encode(msgId, "UTF-8")
+        val (code, bytes) = httpGetBytes("/media/image?chatId=$encChat&msgId=$encMsg", readTimeoutMs = 40_000)
+        if (code !in 200..299 || bytes == null || bytes.isEmpty()) {
+            val errJson = bytes?.toString(Charsets.UTF_8).orEmpty()
+            val errMsg = WaBridgeParser.parseSingleObject(errJson)["error"]?.ifBlank { null }
+                ?: "Could not download image"
+            return@withContext Result.failure(IllegalStateException(errMsg))
+        }
+
+        val bmp = decodeSampledBitmap(bytes, maxDim = 1024)
+            ?: return@withContext Result.failure(IllegalStateException("Unsupported image format"))
+        fullImageCache.put(cacheKey, bmp)
+        if (thumbCache.get(cacheKey) == null) {
+            thumbCache.put(cacheKey, bmp)
+        }
+        Result.success(bmp)
+    }
+
+    private fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w <= 0 || h <= 0) return null
+
+        var sample = 1
+        while (w / sample > maxDim * 2 || h / sample > maxDim * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        val scaled = scaleBitmapIfNeeded(decoded, maxDim)
+        if (scaled !== decoded) decoded.recycle()
+        return scaled
+    }
+
     fun requestPhoneLink(phoneNumber: String) {
         val cleaned = phoneNumber.trim()
         if (cleaned.isEmpty()) return
@@ -526,6 +586,8 @@ class WaWebController(private val appContext: Context) {
             _qrBitmap.value = null
             _pairingCode.value = null
             lastQrContent = ""
+            thumbCache.evictAll()
+            fullImageCache.evictAll()
             _connectionState.value = WaConnectionState.LOADING
             _statusDetail.value = "Clearing session…"
             httpPost("/logout", "{}")
@@ -562,6 +624,27 @@ class WaWebController(private val appContext: Context) {
         } catch (e: Exception) {
             Log.d(TAG, "GET $path failed: ${e.message}")
             null
+        }
+    }
+
+    private fun httpGetBytes(path: String, readTimeoutMs: Int = 15000): Pair<Int, ByteArray?> {
+        return try {
+            val conn = (URL("$BASE_URL$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4000
+                readTimeout = readTimeoutMs
+            }
+            try {
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val bytes = stream?.use { it.readBytes() }
+                code to bytes
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "GET bytes $path failed: ${e.message}")
+            -1 to null
         }
     }
 

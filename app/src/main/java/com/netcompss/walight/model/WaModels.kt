@@ -23,8 +23,20 @@ data class WaMessage(
     val sender: String,
     val text: String,
     val time: String,
-    val isOutgoing: Boolean
-)
+    val isOutgoing: Boolean,
+    val hasImage: Boolean = false
+) {
+    val imageCaption: String
+        get() {
+            if (!hasImage) return text
+            val trimmed = text.trim()
+            return when {
+                trimmed == "[Photo]" -> ""
+                trimmed.startsWith("[Photo] ") -> trimmed.removePrefix("[Photo] ").trim()
+                else -> trimmed
+            }
+        }
+}
 
 data class WaSendResult(
     val requestId: String,

@@ -32,13 +32,15 @@ object WaBridgeParser {
         val items = parseObjectArray(json)
         return items.mapIndexedNotNull { idx, obj ->
             val text = obj["text"].orEmpty()
-            if (text.isBlank()) return@mapIndexedNotNull null
+            val hasImage = obj["hasImage"] == "true"
+            if (text.isBlank() && !hasImage) return@mapIndexedNotNull null
             WaMessage(
                 id = obj["id"]?.ifBlank { "msg_$idx" } ?: "msg_$idx",
                 sender = obj["sender"].orEmpty(),
-                text = text,
+                text = text.ifBlank { "[Photo]" },
                 time = obj["time"].orEmpty(),
-                isOutgoing = obj["isOutgoing"] == "true"
+                isOutgoing = obj["isOutgoing"] == "true",
+                hasImage = hasImage
             )
         }
     }

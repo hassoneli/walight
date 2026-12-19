@@ -5,8 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 JNI_LIBS="$ROOT_DIR/app/src/main/jniLibs"
 
-GO_BIN="${GO_BIN:-/home/eli/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.linux-amd64/bin/go}"
-NDK_DIR="${NDK_DIR:-/home/eli/Android/Sdk/ndk/26.1.10909125}"
+GO_BIN="${GO_BIN:-$(command -v go || echo "$HOME/.local/go/bin/go")}"
+NDK_DIR="${NDK_DIR:-$HOME/Android/Sdk/ndk/26.1.10909125}"
 TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
 API=30
 

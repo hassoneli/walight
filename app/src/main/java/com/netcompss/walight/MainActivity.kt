@@ -39,6 +39,7 @@ import com.netcompss.walight.ui.screens.CallScreen
 import com.netcompss.walight.ui.screens.ChatListScreen
 import com.netcompss.walight.ui.screens.ConversationScreen
 import com.netcompss.walight.ui.screens.ImagePickerScreen
+import com.netcompss.walight.ui.screens.ImageViewerScreen
 import com.netcompss.walight.ui.screens.LinkingScreen
 import com.netcompss.walight.ui.screens.SettingsScreen
 import com.netcompss.walight.ui.theme.WaLightTheme
@@ -339,10 +340,19 @@ private fun WaLightApp(
             }
 
             ConversationScreen(
+                chatId = chatId,
                 chatName = chatName,
                 canCall = !chatId.endsWith("@g.us"),
                 messages = messages,
                 sendStatusText = sendStatusText,
+                loadThumbnail = { cid, mid -> controller.loadMessageThumbnail(cid, mid) },
+                onViewImage = { msg ->
+                    val route = "view_image/${Uri.encode(chatId)}/${Uri.encode(msg.id)}" +
+                        "?caption=${Uri.encode(msg.imageCaption)}" +
+                        "&sender=${Uri.encode(msg.sender)}" +
+                        "&time=${Uri.encode(msg.time)}"
+                    navController.navigate(route)
+                },
                 onCall = { onStartCall(chatId, chatName) },
                 onAttachImage = {
                     onRequestImagePicker {
@@ -357,6 +367,43 @@ private fun WaLightApp(
                     sendStatusText = "Sending…"
                     controller.sendMessage(chatId, text)
                 }
+            )
+        }
+
+        composable(
+            route = "view_image/{chatId}/{msgId}?caption={caption}&sender={sender}&time={time}",
+            arguments = listOf(
+                navArgument("chatId") { type = NavType.StringType },
+                navArgument("msgId") { type = NavType.StringType },
+                navArgument("caption") {
+                    type = NavType.StringType
+                    defaultValue = ""
+                },
+                navArgument("sender") {
+                    type = NavType.StringType
+                    defaultValue = ""
+                },
+                navArgument("time") {
+                    type = NavType.StringType
+                    defaultValue = ""
+                }
+            )
+        ) { backStackEntry ->
+            val chatId = Uri.decode(backStackEntry.arguments?.getString("chatId").orEmpty())
+            val msgId = Uri.decode(backStackEntry.arguments?.getString("msgId").orEmpty())
+            val caption = Uri.decode(backStackEntry.arguments?.getString("caption").orEmpty())
+            val sender = Uri.decode(backStackEntry.arguments?.getString("sender").orEmpty())
+            val time = Uri.decode(backStackEntry.arguments?.getString("time").orEmpty())
+
+            ImageViewerScreen(
+                chatId = chatId,
+                msgId = msgId,
+                sender = sender,
+                time = time,
+                caption = caption,
+                loadThumbnail = { cid, mid -> controller.loadMessageThumbnail(cid, mid) },
+                loadFullImage = { cid, mid -> controller.loadFullImage(cid, mid) },
+                onClose = { navController.popBackStack() }
             )
         }
 

@@ -56,6 +56,7 @@ type MessageDTO struct {
 	Text       string `json:"text"`
 	Time       string `json:"time"`
 	IsOutgoing bool   `json:"isOutgoing"`
+	HasImage   bool   `json:"hasImage,omitempty"`
 	Timestamp  int64  `json:"-"`
 }
 
@@ -83,11 +84,13 @@ type Bridge struct {
 	callMgr   *callManager
 	cancelCtx context.CancelFunc
 
-	chats    map[string]*ChatDTO
-	messages map[string][]*MessageDTO
-	names    map[string]string
-	archived map[string]bool
-	jidPairs map[string]string
+	chats     map[string]*ChatDTO
+	messages  map[string][]*MessageDTO
+	media     map[string]*MediaRecord
+	mediaGate *mediaDownloadGate
+	names     map[string]string
+	archived  map[string]bool
+	jidPairs  map[string]string
 }
 
 var (
@@ -109,14 +112,16 @@ func newBridge(dataDir string, audioPort int) *Bridge {
 	store.DeviceProps.RequireFullSync = proto.Bool(true)
 
 	b := &Bridge{
-		dataDir:  dataDir,
-		state:    "LOADING",
-		detail:   "Connecting to WhatsApp…",
-		chats:    make(map[string]*ChatDTO),
-		messages: make(map[string][]*MessageDTO),
-		names:    make(map[string]string),
-		archived: make(map[string]bool),
-		jidPairs: make(map[string]string),
+		dataDir:   dataDir,
+		state:     "LOADING",
+		detail:    "Connecting to WhatsApp…",
+		chats:     make(map[string]*ChatDTO),
+		messages:  make(map[string][]*MessageDTO),
+		media:     make(map[string]*MediaRecord),
+		mediaGate: newMediaDownloadGate(),
+		names:     make(map[string]string),
+		archived:  make(map[string]bool),
+		jidPairs:  make(map[string]string),
 	}
 	b.callMgr = newCallManager(b, audioPort)
 	b.initCacheDB()
@@ -156,13 +161,25 @@ func (b *Bridge) initCacheDB() {
 			time_str TEXT NOT NULL,
 			is_outgoing INTEGER NOT NULL,
 			ts INTEGER NOT NULL,
+			has_image INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (chat_id, id)
+		);
+		CREATE TABLE IF NOT EXISTS message_media (
+			chat_id TEXT NOT NULL,
+			msg_id TEXT NOT NULL,
+			mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
+			thumb_bytes BLOB,
+			proto_bytes BLOB,
+			file_path TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (chat_id, msg_id)
 		);
 		CREATE TABLE IF NOT EXISTS archived_chats (
 			id TEXT PRIMARY KEY
 		);
 		CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, ts);
 	`)
+	// Idempotent schema upgrade for existing installs upgrading from <= 1.0.5
+	_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN has_image INTEGER NOT NULL DEFAULT 0`)
 	b.cacheDB = db
 	b.cacheDB.SetMaxOpenConns(1)
 	b.dbWriteCh = make(chan func(), 4096)
@@ -225,15 +242,29 @@ func (b *Bridge) loadFromCacheDB() {
 		}
 	}
 
-	mRows, err := b.cacheDB.Query(`SELECT id, chat_id, sender, text, time_str, is_outgoing, ts FROM messages ORDER BY ts ASC`)
+	mediaRows, err := b.cacheDB.Query(`SELECT chat_id, msg_id, mime_type, thumb_bytes, proto_bytes, file_path FROM message_media`)
+	if err == nil {
+		defer mediaRows.Close()
+		for mediaRows.Next() {
+			var rec MediaRecord
+			if err := mediaRows.Scan(&rec.ChatID, &rec.MsgID, &rec.MimeType, &rec.ThumbBytes, &rec.ProtoBytes, &rec.FilePath); err == nil {
+				copyRec := rec
+				b.media[mediaKey(rec.ChatID, rec.MsgID)] = &copyRec
+			}
+		}
+	}
+
+	mRows, err := b.cacheDB.Query(`SELECT id, chat_id, sender, text, time_str, is_outgoing, ts, has_image FROM messages ORDER BY ts ASC`)
 	if err == nil {
 		defer mRows.Close()
 		for mRows.Next() {
 			var m MessageDTO
 			var chatID string
 			var out int
-			if err := mRows.Scan(&m.ID, &chatID, &m.Sender, &m.Text, &m.Time, &out, &m.Timestamp); err == nil {
+			var hasImg int
+			if err := mRows.Scan(&m.ID, &chatID, &m.Sender, &m.Text, &m.Time, &out, &m.Timestamp, &hasImg); err == nil {
 				m.IsOutgoing = out != 0
+				m.HasImage = hasImg != 0 || b.media[mediaKey(chatID, m.ID)] != nil
 				copyM := m
 				b.messages[chatID] = append(b.messages[chatID], &copyM)
 			}
@@ -273,11 +304,17 @@ func (b *Bridge) saveMessageAsync(chatID string, m MessageDTO) {
 	if m.IsOutgoing {
 		out = 1
 	}
+	hasImg := 0
+	if m.HasImage {
+		hasImg = 1
+	}
 	b.enqueueDBWrite(func() {
 		_, _ = b.cacheDB.Exec(
-			`INSERT OR IGNORE INTO messages (id, chat_id, sender, text, time_str, is_outgoing, ts)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			m.ID, chatID, m.Sender, m.Text, m.Time, out, m.Timestamp,
+			`INSERT INTO messages (id, chat_id, sender, text, time_str, is_outgoing, ts, has_image)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(chat_id, id) DO UPDATE SET
+			   has_image = CASE WHEN excluded.has_image != 0 THEN 1 ELSE messages.has_image END`,
+			m.ID, chatID, m.Sender, m.Text, m.Time, out, m.Timestamp, hasImg,
 		)
 	})
 }
@@ -858,13 +895,18 @@ func (b *Bridge) ingestHistorySync(evt *events.HistorySync) {
 			} else {
 				sender = "You"
 			}
+			imgMsg := extractImageMessage(webMsg.GetMessage())
 			dto := &MessageDTO{
 				ID:         msgID,
 				Sender:     sender,
 				Text:       text,
 				Time:       formatTimestamp(ts),
 				IsOutgoing: isFromMe,
+				HasImage:   imgMsg != nil,
 				Timestamp:  ts,
+			}
+			if imgMsg != nil {
+				b.recordImageMediaLocked(jidStr, msgID, imgMsg, nil)
 			}
 			b.appendMessageLocked(jidStr, dto)
 			b.saveMessageAsync(jidStr, *dto)
@@ -939,13 +981,18 @@ func (b *Bridge) ingestMessage(evt *events.Message) {
 	}
 	b.saveChatAsync(*chat)
 
+	imgMsg := extractImageMessage(evt.Message)
 	dto := &MessageDTO{
 		ID:         evt.Info.ID,
 		Sender:     senderName,
 		Text:       text,
 		Time:       formatTimestamp(ts),
 		IsOutgoing: isFromMe,
+		HasImage:   imgMsg != nil,
 		Timestamp:  ts,
+	}
+	if imgMsg != nil {
+		b.recordImageMediaLocked(jidStr, evt.Info.ID, imgMsg, nil)
 	}
 	b.appendMessageLocked(jidStr, dto)
 	b.saveMessageAsync(jidStr, *dto)
@@ -981,6 +1028,9 @@ func (b *Bridge) appendMessageLocked(jidStr string, msg *MessageDTO) {
 	list := b.messages[jidStr]
 	for _, existing := range list {
 		if existing.ID != "" && existing.ID == msg.ID {
+			if msg.HasImage && !existing.HasImage {
+				existing.HasImage = true
+			}
 			return
 		}
 	}
@@ -1169,8 +1219,10 @@ func (b *Bridge) sendImage(chatID, caption, mimeType string, width, height uint3
 		Text:       preview,
 		Time:       formatTimestamp(ts),
 		IsOutgoing: true,
+		HasImage:   true,
 		Timestamp:  ts,
 	}
+	b.recordImageMediaLocked(jidStr, resp.ID, imageMsg, data)
 	b.appendMessageLocked(jidStr, dto)
 	b.saveMessageAsync(jidStr, *dto)
 	return nil
@@ -1215,12 +1267,14 @@ func (b *Bridge) resetSession() {
 	client := b.client
 	b.chats = make(map[string]*ChatDTO)
 	b.messages = make(map[string][]*MessageDTO)
+	b.media = make(map[string]*MediaRecord)
 	b.names = make(map[string]string)
 	b.archived = make(map[string]bool)
 	b.jidPairs = make(map[string]string)
 	if b.cacheDB != nil {
-		_, _ = b.cacheDB.Exec(`DELETE FROM chats; DELETE FROM messages; DELETE FROM archived_chats;`)
+		_, _ = b.cacheDB.Exec(`DELETE FROM chats; DELETE FROM messages; DELETE FROM message_media; DELETE FROM archived_chats;`)
 	}
+	_ = os.RemoveAll(b.mediaDir())
 	b.mu.Unlock()
 
 	if client != nil {
@@ -1405,6 +1459,7 @@ func (b *Bridge) startHTTP(port int) {
 	})
 
 	b.callMgr.registerRoutes(mux)
+	b.registerMediaRoutes(mux)
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	ln, err := net.Listen("tcp", addr)
@@ -1416,6 +1471,7 @@ func (b *Bridge) startHTTP(port int) {
 }
 
 func extractMessageText(msg *waE2E.Message) string {
+	msg = unwrapInnerMessage(msg)
 	if msg == nil {
 		return ""
 	}

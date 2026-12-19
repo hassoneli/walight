@@ -80,4 +80,27 @@ class WaBridgeParserTest {
         assertEquals(WaCallPhase.ENDED, ended.phase)
         assertEquals("rejected", ended.endReason)
     }
+
+    @Test
+    fun parseMessages_parsesImageFlagAndExtractsCaption() {
+        val json = """
+            [
+              {"id":"img1","sender":"Alice","text":"[Photo]","time":"11:10","isOutgoing":false,"hasImage":true},
+              {"id":"img2","sender":"You","text":"[Photo] Beach sunset","time":"11:12","isOutgoing":true,"hasImage":true},
+              {"id":"txt1","sender":"Alice","text":"Nice!","time":"11:13","isOutgoing":false}
+            ]
+        """.trimIndent()
+
+        val messages = WaBridgeParser.parseMessages(json)
+        assertEquals(3, messages.size)
+
+        assertTrue(messages[0].hasImage)
+        assertEquals("", messages[0].imageCaption)
+
+        assertTrue(messages[1].hasImage)
+        assertEquals("Beach sunset", messages[1].imageCaption)
+
+        assertFalse(messages[2].hasImage)
+        assertEquals("Nice!", messages[2].imageCaption)
+    }
 }

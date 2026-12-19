@@ -1,3 +1,8 @@
+1.0.6
+-----
+* Added inline photo thumbnails in chats and a full-screen Wear OS image viewer with pinch-to-zoom, double-tap zoom, and rotary bezel/crown zoom.
+* Added on-demand encrypted media download and local disk caching in wa-core (for incoming, history-synced, and sent photos).
+
 1.0.5
 -----
 * Added support for attaching pictures and screenshots from the watch (with optional caption and Screenshots filter).

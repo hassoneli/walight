@@ -3,10 +3,13 @@ package com.netcompss.walight.ui.screens
 import android.app.Activity
 import android.app.RemoteInput
 import android.content.Intent
+import android.graphics.Bitmap
 import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
@@ -28,15 +31,20 @@ import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,10 +83,13 @@ private val QUICK_REPLIES = listOf(
 
 @Composable
 fun ConversationScreen(
+    chatId: String,
     chatName: String,
     canCall: Boolean,
     messages: List<WaMessage>,
     sendStatusText: String?,
+    loadThumbnail: suspend (String, String) -> Bitmap?,
+    onViewImage: (WaMessage) -> Unit,
     onCall: () -> Unit,
     onAttachImage: () -> Unit,
     onLoadOlder: () -> Unit,
@@ -178,7 +189,12 @@ fun ConversationScreen(
                     )
                 }
                 items(messages, key = { it.id }) { msg ->
-                    MessageBubble(message = msg)
+                    MessageBubble(
+                        chatId = chatId,
+                        message = msg,
+                        loadThumbnail = loadThumbnail,
+                        onViewImage = { onViewImage(msg) }
+                    )
                 }
             }
 
@@ -312,7 +328,12 @@ fun ConversationScreen(
 }
 
 @Composable
-private fun MessageBubble(message: WaMessage) {
+private fun MessageBubble(
+    chatId: String,
+    message: WaMessage,
+    loadThumbnail: suspend (String, String) -> Bitmap?,
+    onViewImage: () -> Unit
+) {
     val alignment = if (message.isOutgoing) Alignment.CenterEnd else Alignment.CenterStart
     val bubbleColor = if (message.isOutgoing) WaOutgoingBubble else WaIncomingBubble
 
@@ -337,12 +358,78 @@ private fun MessageBubble(message: WaMessage) {
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Text(
-                text = message.text,
-                color = Color.White,
-                fontSize = 12.sp,
-                lineHeight = 15.sp
-            )
+            if (message.hasImage) {
+                var thumb by remember(chatId, message.id) { mutableStateOf<Bitmap?>(null) }
+                LaunchedEffect(chatId, message.id) {
+                    thumb = loadThumbnail(chatId, message.id)
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 3.dp, bottom = 4.dp)
+                        .height(108.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.45f))
+                        .clickable(onClick = onViewImage),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val bmp = thumb
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = message.imageCaption.ifBlank { "View photo" },
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(4.dp)
+                                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "Tap",
+                                color = Color.White,
+                                fontSize = 8.sp
+                            )
+                        }
+                    } else {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Image,
+                                contentDescription = "View photo",
+                                tint = WaGreen,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Text(
+                                text = "Tap to view photo",
+                                color = Color.White,
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
+                }
+                val caption = message.imageCaption
+                if (caption.isNotBlank()) {
+                    Text(
+                        text = caption,
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        lineHeight = 15.sp
+                    )
+                }
+            } else {
+                Text(
+                    text = message.text,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    lineHeight = 15.sp
+                )
+            }
             if (message.time.isNotBlank()) {
                 Text(
                     text = message.time,
