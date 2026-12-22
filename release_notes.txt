@@ -1,3 +1,7 @@
+1.0.9
+-----
+* Added Font Size setting (Small 85%, Normal 100%, Large 120%, Extra Large 140%) with a live message bubble preview in Settings.
+
 1.0.8
 -----
 * Fixed outgoing voice messages failing to play on WhatsApp mobile ("something is wrong with the audio file") by replacing Android MediaRecorder OGG output with AudioRecord -> MediaCodec (c2.android.opus.encoder / libopus) -> strict RFC 7845 Ogg/Opus muxing.

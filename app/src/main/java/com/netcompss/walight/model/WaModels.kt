@@ -102,3 +102,21 @@ data class WaCallState(
     val sampleRate: Int = 16000,
     val frameSamples: Int = 960
 )
+
+enum class WaFontSize(
+    val storageKey: String,
+    val label: String,
+    val scale: Float
+) {
+    SMALL("small", "Small", 0.85f),
+    NORMAL("normal", "Normal", 1.0f),
+    LARGE("large", "Large", 1.2f),
+    EXTRA_LARGE("extra_large", "Extra Large", 1.4f);
+
+    companion object {
+        fun fromStorageKey(key: String?): WaFontSize {
+            if (key.isNullOrBlank()) return NORMAL
+            return entries.firstOrNull { it.storageKey == key } ?: NORMAL
+        }
+    }
+}

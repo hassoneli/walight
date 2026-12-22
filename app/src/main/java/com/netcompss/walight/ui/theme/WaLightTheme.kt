@@ -1,7 +1,10 @@
 package com.netcompss.walight.ui.theme
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.wear.compose.material.Colors
 import androidx.wear.compose.material.MaterialTheme
 
@@ -29,9 +32,20 @@ private val WaLightColors = Colors(
 )
 
 @Composable
-fun WaLightTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colors = WaLightColors,
-        content = content
-    )
+fun WaLightTheme(
+    fontScale: Float = 1.0f,
+    content: @Composable () -> Unit
+) {
+    val currentDensity = LocalDensity.current
+    CompositionLocalProvider(
+        LocalDensity provides Density(
+            density = currentDensity.density,
+            fontScale = currentDensity.fontScale * fontScale
+        )
+    ) {
+        MaterialTheme(
+            colors = WaLightColors,
+            content = content
+        )
+    }
 }

@@ -31,6 +31,7 @@ import androidx.wear.compose.navigation.rememberSwipeDismissableNavController
 import com.netcompss.walight.data.WaPreferences
 import com.netcompss.walight.model.WaCallPhase
 import com.netcompss.walight.model.WaConnectionState
+import com.netcompss.walight.model.WaFontSize
 import com.netcompss.walight.service.WaCallService
 import com.netcompss.walight.service.WaNotificationHelper
 import com.netcompss.walight.service.WaWebMonitorService
@@ -38,6 +39,7 @@ import com.netcompss.walight.ui.screens.ArchivedChatsScreen
 import com.netcompss.walight.ui.screens.CallScreen
 import com.netcompss.walight.ui.screens.ChatListScreen
 import com.netcompss.walight.ui.screens.ConversationScreen
+import com.netcompss.walight.ui.screens.FontSizeScreen
 import com.netcompss.walight.ui.screens.ImagePickerScreen
 import com.netcompss.walight.ui.screens.ImageViewerScreen
 import com.netcompss.walight.ui.screens.LinkingScreen
@@ -115,10 +117,17 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
 
         setContent {
-            WaLightTheme {
+            var fontSize by remember { mutableStateOf(preferences.fontSize) }
+
+            WaLightTheme(fontScale = fontSize.scale) {
                 WaLightApp(
                     controller = controller,
                     pendingDeepLinkChat = pendingDeepLinkChat,
+                    fontSize = fontSize,
+                    onFontSizeChanged = { selected ->
+                        fontSize = selected
+                        preferences.fontSize = selected
+                    },
                     onKeepScreenOnChanged = { keepOn ->
                         if (keepOn) {
                             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -265,6 +274,8 @@ class MainActivity : ComponentActivity() {
 private fun WaLightApp(
     controller: WaWebController,
     pendingDeepLinkChat: MutableStateFlow<Pair<String, String>?>,
+    fontSize: WaFontSize,
+    onFontSizeChanged: (WaFontSize) -> Unit,
     onKeepScreenOnChanged: (Boolean) -> Unit,
     onStartCall: (String, String) -> Unit,
     onAnswerCall: () -> Unit,
@@ -519,7 +530,9 @@ private fun WaLightApp(
                 connectionState = connectionState,
                 statusDetail = statusDetail,
                 isMonitoring = isMonitoring,
+                fontSize = fontSize,
                 onToggleMonitoring = onToggleMonitoring,
+                onOpenFontSize = { navController.navigate("font_size") },
                 onReload = {
                     controller.reload()
                     navController.popBackStack()
@@ -528,6 +541,13 @@ private fun WaLightApp(
                     controller.resetSession()
                     navController.popBackStack("home", inclusive = false)
                 }
+            )
+        }
+
+        composable("font_size") {
+            FontSizeScreen(
+                currentFontSize = fontSize,
+                onSelectFontSize = onFontSizeChanged
             )
         }
     }
